@@ -106,7 +106,6 @@ class ml_multi_output_forecaster:
             "AdaBoostRegressor", "SGDRegressor"
         )
         if self.base_estimator_name in single_output_models and len(target_cols) > 1 and self.model_name != "MultiOutputRegressor":
-            from sklearn.multioutput import MultiOutputRegressor
             self.model = MultiOutputRegressor(self.model)
             self.model_name = "MultiOutputRegressor"
 
