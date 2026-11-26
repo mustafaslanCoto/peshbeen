@@ -205,19 +205,40 @@ class prob_forecasts:
                     for _ in range(self.H)
                 ])
 
+        # elif method in {"gaussian", "mvn"}:
+        #     if self.n_calib is not None:
+        #         cov_mat = np.cov(self.resid, rowvar=True)
+        #         cov_sym = 0.5 * (cov_mat + cov_mat.T)
+        #         eigvals, eigvecs = np.linalg.eigh(cov_sym)
+        #         cov_psd = eigvecs @ np.diag(np.maximum(eigvals, 1e-8)) @ eigvecs.T
+        #         self.sigma = cov_psd
+        #         draws = self._rng.multivariate_normal(np.zeros(self.H), self.sigma, size=n_samples)
+        #     else:
+        #         var_resid = np.var(self.resid)
+        #         std_resid = np.sqrt(max(float(var_resid), 1e-8))
+        #         self.sigma = std_resid ** 2
+        #         draws = self._rng.normal(loc=0.0, scale=std_resid, size=(n_samples, self.H))
+
+
         elif method in {"gaussian", "mvn"}:
             if self.n_calib is not None:
-                cov_mat = np.cov(self.resid, rowvar=True)
+                mu = np.mean(self.resid, axis=1)
+                cov_mat = np.atleast_2d(np.cov(self.resid, rowvar=True))
                 cov_sym = 0.5 * (cov_mat + cov_mat.T)
                 eigvals, eigvecs = np.linalg.eigh(cov_sym)
                 cov_psd = eigvecs @ np.diag(np.maximum(eigvals, 1e-8)) @ eigvecs.T
+                self.mu = mu
                 self.sigma = cov_psd
-                draws = self._rng.multivariate_normal(np.zeros(self.H), self.sigma, size=n_samples)
+                draws = self._rng.multivariate_normal(self.mu, self.sigma, size=n_samples)
             else:
-                var_resid = np.var(self.resid)
+                mu_resid = float(np.mean(self.resid))
+                ddof = 1 if len(self.resid) > 1 else 0
+                var_resid = np.var(self.resid, ddof=ddof)
                 std_resid = np.sqrt(max(float(var_resid), 1e-8))
+                self.mu = mu_resid
                 self.sigma = std_resid ** 2
-                draws = self._rng.normal(loc=0.0, scale=std_resid, size=(n_samples, self.H))
+                draws = self._rng.normal(loc=self.mu, scale=std_resid, size=(n_samples, self.H))
+
 
         elif method == "copula":
             if self.n_calib is not None:
