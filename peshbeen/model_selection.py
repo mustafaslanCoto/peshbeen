@@ -1118,26 +1118,44 @@ def optuna_feature_selection(
     prune_start: Optional[int] = None,
     prune_interval: Optional[int] = None,
     importance_threshold: float = 0.8,
-    consensus: float = 1.0,
+    consensus: float = 0.8,
     min_features: int = 1,
     early_stop: bool = False,
     importance_method: str = "auto",
     n_perm_repeats: int = 3,
+    pruning_mode: str = "pareto",
+    max_drop_ratio: Optional[float] = 0.3,
+    min_importance_ratio: float = 0.5,
+    n_shadow: int = 3,
+    shadow_agg: str = "max",
+    rollback: bool = True,
+    degradation_tol: float = 0.0,
+    patience: int = 2,
+    round_score_agg: str = "best",
     eval_horizons: Optional[int] = None,
     verbose: bool = False,
     random_state: Optional[int] = 42,
 ) -> Dict[str, Any]:
     """
-    Iterative Optuna-based feature selection using round-based consensus Pareto pruning.
+    Iterative Optuna-based feature selection with CV-gated rollback and bounded or shadow pruning.
 
-    Runs Optuna trials with time-series cross-validation (`SplitTimeSeries`) and
-    extracts fold-averaged, normalized feature importances directly from the fitted
-    CV models. After `prune_start` completed trials (and every `prune_interval`
-    completed trials thereafter), the top `top_k` lowest-error trials of the current
-    round are inspected. Within each top trial, the minimal feature subset reaching
-    `importance_threshold` cumulative normalized importance is identified, and only
-    candidate features appearing in at least `consensus` fraction of those `top_k`
-    trials are retained for subsequent rounds (bounded below by `min_features`).
+    Runs Optuna trials with time-series cross-validation (`SplitTimeSeries`) and extracts
+    fold-averaged feature importances from the fitted CV models. After `prune_start` completed
+    trials (and every `prune_interval` completed trials thereafter), the top `top_k` lowest-error
+    trials of the current round vote on which candidate features survive:
+
+    - `pruning_mode="pareto"`: Within each top trial, identifies the minimal feature subset
+      reaching `importance_threshold` cumulative normalized importance, and retains features
+      meeting `consensus` across `top_k` trials. Bounded by `max_drop_ratio` per round and
+      protected by `min_importance_ratio` (uniform-share floor) to prevent geometric collapse.
+    - `pruning_mode="shadow"` (Boruta-style): Injects `n_shadow` synthetic random noise columns
+      internally during CV and drops only real features that fail to beat the aggregated
+      shadow noise floor (`shadow_agg`) across at least `consensus` of the `top_k` trials.
+    - CV-gated `rollback` + `patience`: Every pruning step is verified on the next round's CV
+      score. If CV degrades beyond `degradation_tol`, the feature set rolls back to the last
+      accepted checkpoint, halves the drop aggressiveness, and retries up to `patience` times
+      before freezing the winning feature set (either stopping if `early_stop=True` or spending
+      remaining trials tuning hyperparameters on the frozen subset without importance overhead).
 
     Supports `ml_forecaster` and `ml_direct_forecaster`.
 
@@ -1189,33 +1207,61 @@ def optuna_feature_selection(
         Completed trials required between subsequent pruning rounds. Defaults to
         `prune_start`.
     importance_threshold : float, default 0.8
-        Cumulative normalized importance cutoff (0 < threshold <= 1.0) used within
-        each top trial to form its Pareto top feature set.
-    consensus : float, default 1.0
+        Cumulative normalized importance cutoff (0 < threshold <= 1.0) used in
+        `"pareto"` mode within each top trial.
+    consensus : float, default 0.8
         Minimum fraction of `top_k` trials (0 < consensus <= 1.0) in which a feature
-        must appear in the Pareto top set to survive. `1.0` means always present.
+        must pass the round criterion to survive.
     min_features : int, default 1
         Minimum number of candidate features to retain after pruning.
     early_stop : bool, default False
-        If True, stops the Optuna study early once a pruning round drops zero
-        features or reaches the `min_features` floor.
-    importance_method : {"auto", "native", "permutation"}, default "auto"
+        If True, stops the Optuna study early once pruning converges, reaches
+        `min_features`, or exhausts `patience` after a rollback.
+    importance_method : {"auto", "native", "permutation", "oof_permutation"}, default "auto"
         How feature importances are computed per fold:
         - `"auto"`: uses native `feature_importances_` or standardized `|coef_| * std(X)`
           (unwrapping `sklearn.pipeline.Pipeline` when feature count is unchanged), and
-          falls back to permutation importance for estimators without native importances
-          (e.g. `HistGradientBoostingRegressor`, `SVR`, `MLPRegressor`, `KNeighborsRegressor`).
+          falls back to grouped permutation importance for estimators without native
+          importances (e.g. `HistGradientBoostingRegressor`, `SVR`, `MLPRegressor`).
         - `"native"`: requires native `feature_importances_` / `coef_` and raises `ValueError` otherwise.
-        - `"permutation"`: always uses MSE permutation importance.
+        - `"permutation"`: always uses grouped in-sample MSE permutation importance.
+        - `"oof_permutation"`: fits a clone on the chronological prefix of each training fold
+          and computes grouped MSE permutation importance on the unseen temporal tail.
     n_perm_repeats : int, default 3
-        Number of permutation repeats per feature when permutation importance is used.
+        Number of permutation repeats per logical feature when permutation importance is used.
+    pruning_mode : {"pareto", "shadow"}, default "pareto"
+        Feature-filtering criterion: `"pareto"` uses cumulative normalized importance with
+        bounded drop rate and uniform-share protection; `"shadow"` uses Boruta-style
+        synthetic random noise features as a statistical significance floor.
+    max_drop_ratio : float, optional, default 0.3
+        Maximum fraction of active candidate features that may be dropped in a single
+        pruning round (0 < max_drop_ratio <= 1.0). Set to `None` for uncapped drops.
+    min_importance_ratio : float, default 0.5
+        Uniform-share protection multiplier in `"pareto"` mode: features with mean normalized
+        importance >= `min_importance_ratio / n_active` are protected from pruning. Set to
+        `0.0` to disable.
+    n_shadow : int, default 3
+        Number of synthetic shadow noise features injected per fold in `"shadow"` mode.
+    shadow_agg : {"max", "median", "mean"}, default "max"
+        Statistic used to aggregate shadow feature importances into the noise floor.
+    rollback : bool, default True
+        If True, verifies every pruning step on the next round's CV score and rolls back
+        to the last accepted checkpoint if accuracy degrades beyond `degradation_tol`.
+    degradation_tol : float, default 0.0
+        Maximum relative CV score degradation allowed when accepting a smaller feature
+        subset (e.g. `0.01` allows up to 1% worse CV score). `0.0` requires non-degrading CV.
+    patience : int, default 2
+        Number of failed/rolled-back pruning attempts allowed before freezing the
+        accepted feature set.
+    round_score_agg : {"best", "top_k_mean"}, default "best"
+        How a round's CV score is summarized for the rollback gate.
     eval_horizons : int, optional
         Starting horizon (1-indexed) for metric evaluation on `ml_forecaster`. Must
         be `None` for `ml_direct_forecaster`.
     verbose : bool, default False
-        If True, prints per-trial progress and round-by-round pruning summaries.
+        If True, prints per-trial progress and round-by-round pruning/rollback summaries.
     random_state : int, optional, default 42
-        Random seed for Optuna's `TPESampler` and permutation importance.
+        Random seed for Optuna's `TPESampler`, shadow feature generation, and permutation importance.
 
     Returns
     -------
@@ -1231,6 +1277,7 @@ def optuna_feature_selection(
     except ImportError:
         raise ImportError("optuna is required for hyperparameter optimization. Install with `pip install optuna`.")
 
+    # ── 1. Validate model & arguments ────────────────────────────────────────
     if not hasattr(model, "get_name") or model.get_name() not in ("ml_forecaster", "ml_direct_forecaster"):
         raise ValueError(
             "optuna_feature_selection currently supports only `ml_forecaster` and `ml_direct_forecaster`."
@@ -1274,10 +1321,26 @@ def optuna_feature_selection(
         raise ValueError("min_features must be >= 0.")
     if eval_num < 1:
         raise ValueError("eval_num must be >= 1.")
-    if importance_method not in ("auto", "native", "permutation"):
-        raise ValueError("importance_method must be one of 'auto', 'native', or 'permutation'.")
+    if importance_method not in ("auto", "native", "permutation", "oof_permutation"):
+        raise ValueError("importance_method must be one of 'auto', 'native', 'permutation', or 'oof_permutation'.")
     if n_perm_repeats < 1:
         raise ValueError("n_perm_repeats must be >= 1.")
+    if pruning_mode not in ("pareto", "shadow"):
+        raise ValueError("pruning_mode must be either 'pareto' or 'shadow'.")
+    if max_drop_ratio is not None and not (0.0 < max_drop_ratio <= 1.0):
+        raise ValueError("max_drop_ratio must be None or in (0, 1.0].")
+    if min_importance_ratio < 0.0:
+        raise ValueError("min_importance_ratio must be >= 0.0.")
+    if n_shadow < 1:
+        raise ValueError("n_shadow must be >= 1.")
+    if shadow_agg not in ("max", "median", "mean"):
+        raise ValueError("shadow_agg must be one of 'max', 'median', or 'mean'.")
+    if degradation_tol < 0.0:
+        raise ValueError("degradation_tol must be >= 0.0.")
+    if patience < 1:
+        raise ValueError("patience must be >= 1.")
+    if round_score_agg not in ("best", "top_k_mean"):
+        raise ValueError("round_score_agg must be either 'best' or 'top_k_mean'.")
 
     prune_start = max(startup_trials, top_k) if prune_start is None else prune_start
     prune_interval = prune_start if prune_interval is None else prune_interval
@@ -1293,6 +1356,9 @@ def optuna_feature_selection(
     permanent_set = set(permanent_features) if permanent_features is not None else set()
     perm_rng = np.random.default_rng(random_state)
 
+    # ── 2. Build candidate & permanent feature registries ────────────────────
+    # Maps each lag_transform instance to the exact column name generated by data_prep()
+    # so model importances map back 1-to-1 to the transform objects.
     def _transform_col_name(func) -> str:
         cls_name = func.__class__.__name__
         if cls_name in ("expanding_std", "expanding_mean"):
@@ -1377,6 +1443,18 @@ def optuna_feature_selection(
         max(min_features, 1 if n_permanent_features == 0 else 0),
     )
 
+    # Collision-free internal names for synthetic Boruta-style shadow noise columns
+    shadow_cols = []
+    if pruning_mode == "shadow":
+        idx_s = 0
+        while len(shadow_cols) < n_shadow:
+            cand_name = f"__peshbeen_shadow_{idx_s}__"
+            if cand_name not in df.columns:
+                shadow_cols.append(cand_name)
+            idx_s += 1
+    shadow_col_set = set(shadow_cols)
+
+    # ── 3. Estimator, shadow-feature & importance helpers ────────────────────
     _forecaster_keys = {"box_cox", "box_cox_biasadj"}
 
     def _clone_unfitted_estimator(est):
@@ -1405,74 +1483,212 @@ def optuna_feature_selection(
         if "box_cox_biasadj" in params:
             target_model.biasadj = params["box_cox_biasadj"]
 
-    def _permutation_importances(est, X_df: pd.DataFrame, y_arr: np.ndarray) -> np.ndarray:
+    def _attach_shadow_features(
+        train_df: pd.DataFrame,
+        test_df: pd.DataFrame,
+        source_cols: List[str],
+        rng: np.random.Generator,
+    ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """
+        Append synthetic noise columns (shadow features) to train and test folds.
+        Train shadow columns are row-permuted copies of numeric training predictors;
+        test shadow columns are sampled independently with replacement from the training
+        distribution to prevent any test-set leakage while matching column scale.
+        """
+        tr_out = train_df.copy()
+        te_out = test_df.copy()
+        numeric_sources = [c for c in source_cols if pd.api.types.is_numeric_dtype(train_df[c])]
+        if not numeric_sources:
+            numeric_sources = [target_col] if pd.api.types.is_numeric_dtype(train_df[target_col]) else []
+
+        n_tr, n_te = len(tr_out), len(te_out)
+        for j, sc in enumerate(shadow_cols):
+            if numeric_sources:
+                src_vals = train_df[numeric_sources[j % len(numeric_sources)]].to_numpy(dtype=float)
+                finite_vals = src_vals[np.isfinite(src_vals)]
+                if len(finite_vals) > 0 and float(np.std(finite_vals)) > 0.0:
+                    tr_out[sc] = rng.permutation(src_vals)
+                    te_out[sc] = rng.choice(finite_vals, size=n_te, replace=True)
+                    continue
+            tr_out[sc] = rng.standard_normal(n_tr)
+            te_out[sc] = rng.standard_normal(n_te)
+        return tr_out, te_out
+
+    def _map_cols_to_logical(
+        cols: List[str],
+        active_cat_vars: List[str],
+        use_cat_map: bool,
+    ) -> Tuple[List[str], Dict[str, List[int]]]:
+        """
+        Map encoded design-matrix columns (e.g. OneHotEncoder dummies) back to their
+        logical feature names so categorical variables are scored and pruned as a unit.
+        """
+        sorted_cats = sorted(active_cat_vars, key=len, reverse=True) if active_cat_vars else []
+        logical_names: List[str] = []
+        groups: Dict[str, List[int]] = {}
+        for idx, col_name in enumerate(cols):
+            logical_name = col_name
+            if use_cat_map and col_name not in sorted_cats:
+                for cat_col in sorted_cats:
+                    if col_name.startswith(f"{cat_col}_"):
+                        logical_name = cat_col
+                        break
+            logical_names.append(logical_name)
+            groups.setdefault(logical_name, []).append(idx)
+        return logical_names, groups
+
+    def _grouped_permutation_importances(
+        est,
+        X_df: pd.DataFrame,
+        y_arr: np.ndarray,
+        col_groups: Dict[str, List[int]],
+    ) -> Dict[str, float]:
+        """
+        Compute normalized MSE permutation importance per logical feature group.
+        Permuting all dummy columns of a categorical variable together preserves
+        valid category encodings and avoids redundant evaluations.
+        """
         base_pred = np.asarray(est.predict(X_df), dtype=float).ravel()
         base_mse = float(np.mean((y_arr - base_pred) ** 2))
         X_work = X_df.copy()
         n_rows = len(X_work)
-        scores = np.zeros(X_df.shape[1], dtype=float)
-        for j, col in enumerate(X_df.columns):
-            orig_series = X_work[col].copy()
+        cols = list(X_df.columns)
+        raw_scores: Dict[str, float] = {}
+
+        for logical_name, col_idxs in col_groups.items():
+            group_cols = [cols[idx] for idx in col_idxs]
+            orig_block = X_work[group_cols].copy()
             acc = 0.0
             for _ in range(n_perm_repeats):
                 perm = perm_rng.permutation(n_rows)
-                X_work[col] = orig_series.iloc[perm].values
+                X_work[group_cols] = orig_block.iloc[perm].values
                 pred_p = np.asarray(est.predict(X_work), dtype=float).ravel()
                 acc += float(np.mean((y_arr - pred_p) ** 2)) - base_mse
-            X_work[col] = orig_series
-            scores[j] = max(0.0, acc / n_perm_repeats)
-        total = scores.sum()
-        return scores / total if total > 0.0 else np.zeros_like(scores)
+            X_work[group_cols] = orig_block
+            raw_scores[logical_name] = max(0.0, acc / n_perm_repeats)
 
-    def _single_estimator_importances(est, X_df: pd.DataFrame, y_arr: np.ndarray) -> np.ndarray:
-        if importance_method != "permutation":
-            target_est = est
-            X_for_std = X_df
-            can_use_native = True
+        total = sum(raw_scores.values())
+        if total <= 0.0:
+            return {k: 0.0 for k in raw_scores}
+        return {k: v / total for k, v in raw_scores.items()}
 
-            if hasattr(est, "steps") and isinstance(getattr(est, "steps", None), list) and len(est.steps) > 0:
-                if len(est.steps) > 1:
-                    X_t = est[:-1].transform(X_df)
-                    if X_t.shape[1] == X_df.shape[1]:
-                        target_est = est.steps[-1][1]
-                        X_for_std = (
-                            X_t if isinstance(X_t, pd.DataFrame)
-                            else pd.DataFrame(X_t, columns=X_df.columns, index=X_df.index)
-                        )
-                    else:
-                        can_use_native = False
+    def _fit_kwargs_for_estimator(fitted_model) -> dict:
+        """Replicate native categorical fit kwargs used by ml_forecaster / ml_direct_forecaster."""
+        if getattr(fitted_model, "cat_encoder", None) is not None:
+            return {}
+        mname = getattr(fitted_model, "model_name", "")
+        cat_vars = getattr(fitted_model, "cat_variables", None)
+        if mname == "LGBMRegressor":
+            return {"categorical_feature": cat_vars}
+        if mname == "CatBoostRegressor":
+            return {"cat_features": cat_vars, "verbose": False}
+        return {}
+
+    def _oof_perm_single_estimator(
+        fitted_model,
+        X_df: pd.DataFrame,
+        y_arr: np.ndarray,
+        col_groups: Dict[str, List[int]],
+        fallback_est,
+    ) -> Dict[str, float]:
+        """
+        Chronological out-of-fold permutation importance: fit an unfitted clone on the
+        training prefix and permute features on the unseen temporal validation tail.
+        Falls back to in-sample permutation if too few rows exist for a clean split.
+        """
+        n_rows = len(X_df)
+        if n_rows < 20:
+            return _grouped_permutation_importances(fallback_est, X_df, y_arr, col_groups)
+
+        val_len = max(5, min(max(test_size, int(0.15 * n_rows)), int(0.30 * n_rows), n_rows - 10))
+        X_tr, X_va = X_df.iloc[:-val_len], X_df.iloc[-val_len:]
+        y_tr, y_va = y_arr[:-val_len], y_arr[-val_len:]
+
+        est_oof = _clone_unfitted_estimator(fitted_model.model)
+        if getattr(fitted_model, "cat_encoder", None) is None:
+            mname = getattr(fitted_model, "model_name", "")
+            if mname == "XGBRegressor" and hasattr(est_oof, "set_params"):
+                try:
+                    est_oof.set_params(enable_categorical=True)
+                except Exception:
+                    pass
+            elif mname == "HistGradientBoostingRegressor" and hasattr(est_oof, "set_params"):
+                try:
+                    est_oof.set_params(categorical_features="from_dtype")
+                except Exception:
+                    pass
+
+        fit_kwargs = _fit_kwargs_for_estimator(fitted_model)
+        est_oof.fit(X_tr, y_tr, **fit_kwargs)
+        return _grouped_permutation_importances(est_oof, X_va, y_va, col_groups)
+
+    def _single_estimator_native_importances(est, X_df: pd.DataFrame) -> Optional[np.ndarray]:
+        """Extract normalized native importances (or standardized |coef_|), unwrapping Pipelines."""
+        target_est = est
+        X_for_std = X_df
+        can_use_native = True
+
+        if hasattr(est, "steps") and isinstance(getattr(est, "steps", None), list) and len(est.steps) > 0:
+            if len(est.steps) > 1:
+                X_t = est[:-1].transform(X_df)
+                if X_t.shape[1] == X_df.shape[1]:
+                    target_est = est.steps[-1][1]
+                    X_for_std = (
+                        X_t if isinstance(X_t, pd.DataFrame)
+                        else pd.DataFrame(X_t, columns=X_df.columns, index=X_df.index)
+                    )
                 else:
-                    target_est = est.steps[0][1]
+                    can_use_native = False
+            else:
+                target_est = est.steps[0][1]
 
-            if can_use_native:
-                imp = None
-                if hasattr(target_est, "feature_importances_"):
-                    imp = np.asarray(target_est.feature_importances_, dtype=float).ravel()
-                elif hasattr(target_est, "coef_"):
-                    coefs = np.abs(np.asarray(target_est.coef_, dtype=float).ravel())
-                    x_std = X_for_std.std(ddof=0).to_numpy(dtype=float)
-                    imp = coefs * np.where(np.isfinite(x_std), x_std, 0.0)
-                elif hasattr(target_est, "get_feature_importance"):
-                    imp = np.asarray(target_est.get_feature_importance(), dtype=float).ravel()
+        if can_use_native:
+            imp = None
+            if hasattr(target_est, "feature_importances_"):
+                imp = np.asarray(target_est.feature_importances_, dtype=float).ravel()
+            elif hasattr(target_est, "coef_"):
+                coefs = np.abs(np.asarray(target_est.coef_, dtype=float).ravel())
+                x_std = X_for_std.std(ddof=0).to_numpy(dtype=float)
+                imp = coefs * np.where(np.isfinite(x_std), x_std, 0.0)
+            elif hasattr(target_est, "get_feature_importance"):
+                imp = np.asarray(target_est.get_feature_importance(), dtype=float).ravel()
 
-                if imp is not None:
-                    imp = np.maximum(imp, 0.0)
-                    total = imp.sum()
-                    return imp / total if total > 0.0 else np.zeros_like(imp)
-
-        if importance_method == "native":
-            raise ValueError(
-                f"Base estimator '{est.__class__.__name__}' does not expose native `feature_importances_` or `coef_` "
-                "(or transforms feature dimensionality inside a Pipeline). Use `importance_method='auto'` or `'permutation'`."
-            )
-
-        return _permutation_importances(est, X_df, y_arr)
+            if imp is not None:
+                imp = np.maximum(imp, 0.0)
+                total = imp.sum()
+                return imp / total if total > 0.0 else np.zeros_like(imp)
+        return None
 
     def _extract_fold_importances(fitted_model, active_cat_vars: List[str]) -> Dict[str, float]:
+        """Extract normalized logical-feature importances for one CV fold."""
         X_df = fitted_model.X
         cols = list(X_df.columns)
+        use_cat_map = fitted_model.cat_encoder is not None and len(active_cat_vars) > 0
+        logical_names, col_groups = _map_cols_to_logical(cols, active_cat_vars, use_cat_map)
+
+        def _score_one(est, X_sub: pd.DataFrame, y_sub: np.ndarray) -> Dict[str, float]:
+            if importance_method == "oof_permutation":
+                return _oof_perm_single_estimator(fitted_model, X_sub, y_sub, col_groups, est)
+            if importance_method == "permutation":
+                return _grouped_permutation_importances(est, X_sub, y_sub, col_groups)
+
+            native_imp = _single_estimator_native_importances(est, X_sub)
+            if native_imp is not None:
+                agg: Dict[str, float] = {}
+                for lname, val in zip(logical_names, native_imp):
+                    agg[lname] = agg.get(lname, 0.0) + float(val)
+                return agg
+
+            if importance_method == "native":
+                raise ValueError(
+                    f"Base estimator '{est.__class__.__name__}' does not expose native `feature_importances_` or `coef_` "
+                    "(or transforms feature dimensionality inside a Pipeline). Use `importance_method='auto'`, "
+                    "`'permutation'`, or `'oof_permutation'`."
+                )
+            return _grouped_permutation_importances(est, X_sub, y_sub, col_groups)
+
         if is_direct:
-            imp_list = []
+            horizon_maps = []
             for h in fitted_model.H:
                 df_h = X_df.copy()
                 if getattr(fitted_model, "future_exog_enc", None) is not None:
@@ -1482,26 +1698,14 @@ def optuna_feature_selection(
                 valid_mask = df_h.notna().all(axis=1) & y_h_ser.notna()
                 X_h = df_h.loc[valid_mask]
                 y_h = y_h_ser.loc[valid_mask].to_numpy(dtype=float)
-                imp_list.append(_single_estimator_importances(fitted_model.direct_models[h], X_h, y_h))
-            raw_imp = np.vstack(imp_list).mean(axis=0)
-        else:
-            y_arr = np.asarray(fitted_model.y, dtype=float).ravel()
-            raw_imp = _single_estimator_importances(fitted_model.model_fit, X_df, y_arr)
+                horizon_maps.append(_score_one(fitted_model.direct_models[h], X_h, y_h))
+            all_k = sorted({k for hm in horizon_maps for k in hm.keys()})
+            return {k: float(np.mean([hm.get(k, 0.0) for hm in horizon_maps])) for k in all_k}
 
-        logical_imp: Dict[str, float] = {}
-        sorted_cats = sorted(active_cat_vars, key=len, reverse=True) if active_cat_vars else []
-        use_cat_map = fitted_model.cat_encoder is not None and len(sorted_cats) > 0
+        y_arr = np.asarray(fitted_model.y, dtype=float).ravel()
+        return _score_one(fitted_model.model_fit, X_df, y_arr)
 
-        for col_name, val in zip(cols, raw_imp):
-            logical_name = col_name
-            if use_cat_map and col_name not in sorted_cats:
-                for cat_col in sorted_cats:
-                    if col_name.startswith(f"{cat_col}_"):
-                        logical_name = cat_col
-                        break
-            logical_imp[logical_name] = logical_imp.get(logical_name, 0.0) + float(val)
-        return logical_imp
-
+    # ── 4. Pruning state machine & decision engine ───────────────────────────
     tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
 
     state = {
@@ -1509,6 +1713,17 @@ def optuna_feature_selection(
         "round_target": prune_start,
         "round_records": [],
         "active_keys": list(active_keys),
+        # Checkpoint fields for CV-gated rollback
+        "accepted_keys": list(active_keys),
+        "accepted_score": None,
+        "accepted_round": 0,
+        "accepted_top_trials": None,
+        "accepted_imp_map": None,
+        "current_drop_ratio": max_drop_ratio,
+        "no_improve_rounds": 0,
+        "pruning_frozen": False,
+        "pending_prune": False,
+        "last_pruned_keys": [],
         "pruning_history": [],
         "last_round_stats": None,
     }
@@ -1524,6 +1739,127 @@ def optuna_feature_selection(
         ]
         return cur_exogs, cur_lags, cur_transforms
 
+    def _compute_prune_decision(
+        cur_keys: List[str],
+        top_trials: List[Tuple[int, float, Dict[str, float]]],
+        drop_ratio: Optional[float],
+        max_n_drop: Optional[int] = None,
+    ) -> Tuple[List[str], List[str], Dict[str, Dict[str, Any]]]:
+        """
+        Decide which active candidate features survive a pruning round.
+        Supports `"pareto"` (cumulative importance + uniform-share guard) and
+        `"shadow"` (Boruta noise-floor comparison), bounded by `drop_ratio` /
+        `max_n_drop` and `effective_min_features`.
+        """
+        n_cand = len(cur_keys)
+        n_top = len(top_trials)
+        M = np.array(
+            [[max(0.0, rec_imp.get(k, 0.0)) for k in cur_keys] for _, _, rec_imp in top_trials],
+            dtype=float,
+        )
+
+        # Row-normalize candidate importances so uniform_floor & mean_importance
+        # always reflect relative share among the currently active candidates.
+        norm_M = np.zeros_like(M)
+        for i in range(n_top):
+            rsum = M[i].sum()
+            if rsum > 0.0:
+                norm_M[i] = M[i] / rsum
+
+        selected_mask = np.zeros((n_top, n_cand), dtype=bool)
+
+        if pruning_mode == "shadow":
+            for i, (_, _, rec_imp) in enumerate(top_trials):
+                s_vals = np.array([max(0.0, rec_imp.get(sc, 0.0)) for sc in shadow_cols], dtype=float)
+                if len(s_vals) == 0:
+                    noise_floor = 0.0
+                elif shadow_agg == "max":
+                    noise_floor = float(np.max(s_vals))
+                elif shadow_agg == "median":
+                    noise_floor = float(np.median(s_vals))
+                else:
+                    noise_floor = float(np.mean(s_vals))
+                # A real feature must strictly exceed the synthetic noise floor
+                selected_mask[i] = M[i] > noise_floor
+        else:
+            for i in range(n_top):
+                w = norm_M[i]
+                if w.sum() <= 0.0:
+                    selected_mask[i, :] = True
+                    continue
+                order = np.argsort(-w)
+                cum = np.cumsum(w[order])
+                idx = min(int(np.searchsorted(cum, importance_threshold, side="left")), n_cand - 1)
+                thr = w[order[idx]]
+                selected_mask[i] = (w >= thr) & (w > 0.0)
+
+        freq = selected_mask.mean(axis=0)
+        mean_imp = norm_M.mean(axis=0)
+
+        # Uniform-share protection in Pareto mode prevents scale-free geometric collapse
+        # once only true signal features remain (e.g. protecting discrete calendar vars).
+        uniform_floor = (min_importance_ratio / n_cand) if (pruning_mode == "pareto" and min_importance_ratio > 0.0 and n_cand > 0) else 0.0
+        initial_kept_set = {
+            j for j in range(n_cand)
+            if (freq[j] >= consensus - 1e-12) or (uniform_floor > 0.0 and mean_imp[j] >= uniform_floor)
+        }
+
+        drop_candidates = [j for j in range(n_cand) if j not in initial_kept_set]
+        allowed_drops = max(0, n_cand - effective_min_features)
+        if drop_ratio is not None and n_cand > effective_min_features:
+            allowed_drops = min(allowed_drops, max(1, int(np.floor(n_cand * drop_ratio))))
+        if max_n_drop is not None:
+            allowed_drops = min(allowed_drops, max(0, int(max_n_drop)))
+
+        # If more features failed the vote than allowed_drops, drop ONLY the weakest ones
+        if len(drop_candidates) > allowed_drops:
+            drop_candidates.sort(key=lambda j: (freq[j], mean_imp[j], -j))
+            final_drop_set = set(drop_candidates[:allowed_drops])
+        else:
+            final_drop_set = set(drop_candidates)
+
+        kept_idx = [j for j in range(n_cand) if j not in final_drop_set]
+        if len(kept_idx) < effective_min_features:
+            ranked = sorted(range(n_cand), key=lambda j: (-freq[j], -mean_imp[j], j))
+            kept_idx = sorted(ranked[:effective_min_features])
+
+        kept_set = set(kept_idx)
+        new_keys = [cur_keys[j] for j in range(n_cand) if j in kept_set]
+        pruned_keys = [cur_keys[j] for j in range(n_cand) if j not in kept_set]
+        round_stats = {
+            cur_keys[j]: {"consensus": float(freq[j]), "mean_importance": float(mean_imp[j]), "kept": j in kept_set}
+            for j in range(n_cand)
+        }
+        return new_keys, pruned_keys, round_stats
+
+    def _record_history(
+        round_num: int,
+        n_trials: int,
+        top_trials: List[Tuple[int, float, Dict[str, float]]],
+        best_round_score: float,
+        round_score: float,
+        accepted_score: Optional[float],
+        status: str,
+        n_before: int,
+        new_keys: List[str],
+        pruned_keys: List[str],
+    ) -> None:
+        state["pruning_history"].append({
+            "round": round_num,
+            "status": status,
+            "n_trials_in_round": n_trials,
+            "top_k_trials": [t[0] for t in top_trials],
+            "best_round_score": float(best_round_score),
+            "round_score": float(round_score),
+            "accepted_score": float(accepted_score) if accepted_score is not None else np.nan,
+            "n_before": n_before,
+            "n_after": len(new_keys),
+            "n_pruned": len(pruned_keys),
+            "pruned_features": [candidate_meta[k]["label"] for k in pruned_keys],
+            "kept_features": [candidate_meta[k]["label"] for k in new_keys],
+        })
+
+    # ── 5. Optuna objective & CV loop ────────────────────────────────────────
     def objective(trial: optuna.Trial) -> float:
         params = {name: suggest_fn(trial) for name, suggest_fn in param_space.items()}
         fit_params = _fit_params(params)
@@ -1555,12 +1891,22 @@ def optuna_feature_selection(
         df_cols = [target_col] + cur_exogs
         df_ = df[df_cols]
 
+        # Skip shadow generation and importance extraction once pruning is frozen for speed
+        frozen_now = state["pruning_frozen"]
+        use_shadow = (pruning_mode == "shadow") and (not frozen_now)
+        extract_imp = not frozen_now
+
         cv_scores = []
         fold_imps = []
 
         for step_idx, (train_idx, test_idx) in enumerate(tscv.split(df_)):
             train = df_.iloc[train_idx]
             test = df_.iloc[test_idx]
+
+            if use_shadow:
+                fold_seed = (None if random_state is None else (random_state + trial.number * 1009 + step_idx))
+                fold_rng = np.random.default_rng(fold_seed)
+                train, test = _attach_shadow_features(train, test, cur_exogs, fold_rng)
 
             y_true = test[target_col].values
             if is_direct:
@@ -1570,7 +1916,8 @@ def optuna_feature_selection(
                 exog_t = test.drop(columns=[target_col]) if test.shape[1] > 1 else None
 
             model_.fit(train)
-            fold_imps.append(_extract_fold_importances(model_, active_cat_vars))
+            if extract_imp:
+                fold_imps.append(_extract_fold_importances(model_, active_cat_vars))
             y_pred = model_.forecast(H=len(test), exog=exog_t)
 
             if eval_horizons is not None:
@@ -1587,13 +1934,17 @@ def optuna_feature_selection(
             if trial.should_prune():
                 raise optuna.TrialPruned()
 
-        all_logical = sorted({k for fi in fold_imps for k in fi.keys()})
-        fold_avg_imp = {
-            k: float(np.mean([fi.get(k, 0.0) for fi in fold_imps]))
-            for k in all_logical
-        }
+        if fold_imps:
+            all_logical = sorted({k for fi in fold_imps for k in fi.keys()})
+            fold_avg_imp = {
+                k: float(np.mean([fi.get(k, 0.0) for fi in fold_imps]))
+                for k in all_logical
+            }
+        else:
+            fold_avg_imp = {}
 
         trial.set_user_attr("round", state["round"])
+        trial.set_user_attr("frozen_phase", frozen_now)
         trial.set_user_attr("lags", cur_lags)
         trial.set_user_attr("exogs", [c for c in cur_exogs if c in cand_exog_set])
         trial.set_user_attr("all_exogs", cur_exogs)
@@ -1604,95 +1955,189 @@ def optuna_feature_selection(
 
         return float(np.mean(cv_scores))
 
+    # ── 6. Round-end pruning & CV-gated rollback callback ────────────────────
     def _pruning_callback(study: "optuna.Study", trial: "optuna.trial.FrozenTrial") -> None:
         if verbose:
+            phase_lbl = "Frozen" if trial.user_attrs.get("frozen_phase", state["pruning_frozen"]) else f"Round {state['round']:2}"
             if trial.state == optuna.trial.TrialState.PRUNED:
                 pruned_step = list(trial.intermediate_values.keys())[-1] if trial.intermediate_values else "N/A"
-                print(f"Trial {trial.number:3} | Round {state['round']:2} | Status: PRUNED   | Pruned at step: {pruned_step}")
+                print(f"Trial {trial.number:3} | {phase_lbl} | Status: PRUNED   | Pruned at step: {pruned_step}")
             elif trial.state == optuna.trial.TrialState.COMPLETE:
                 print(
-                    f"Trial {trial.number:3} | Round {state['round']:2} | Status: COMPLETE | "
+                    f"Trial {trial.number:3} | {phase_lbl} | Status: COMPLETE | "
                     f"Value: {trial.value:.6f} | Best: {study.best_value:.6f} (Trial {study.best_trial.number})"
                 )
 
-        if trial.state != optuna.trial.TrialState.COMPLETE:
+        if trial.state != optuna.trial.TrialState.COMPLETE or state["pruning_frozen"]:
             return
 
         state["round_records"].append((trial.number, float(trial.value), trial.user_attrs["fold_avg_imp"]))
 
-        if len(state["round_records"]) >= state["round_target"] and len(state["active_keys"]) > effective_min_features:
-            cur_keys = list(state["active_keys"])
-            sorted_records = sorted(state["round_records"], key=lambda x: x[1])
-            top_trials = sorted_records[:top_k]
+        if len(state["round_records"]) < state["round_target"]:
+            return
 
-            M = np.array(
-                [[rec_imp.get(k, 0.0) for k in cur_keys] for _, _, rec_imp in top_trials],
-                dtype=float,
-            )
+        cur_keys = list(state["active_keys"])
+        sorted_records = sorted(state["round_records"], key=lambda x: x[1])
+        top_trials = sorted_records[:top_k]
+        best_round_score = float(top_trials[0][1])
+        round_score = best_round_score if round_score_agg == "best" else float(np.mean([t[1] for t in top_trials]))
 
-            n_top, n_cand = M.shape
-            selected_mask = np.zeros((n_top, n_cand), dtype=bool)
-            norm_M = np.zeros_like(M)
-
-            for i in range(n_top):
-                row = np.maximum(M[i], 0.0)
-                row_sum = row.sum()
-                if row_sum <= 0.0:
-                    selected_mask[i, :] = True
-                    continue
-                w = row / row_sum
-                norm_M[i] = w
-                order = np.argsort(-w)
-                cum = np.cumsum(w[order])
-                idx = min(int(np.searchsorted(cum, importance_threshold, side="left")), n_cand - 1)
-                thr = w[order[idx]]
-                selected_mask[i] = (w >= thr) & (w > 0.0)
-
-            freq = selected_mask.mean(axis=0)
-            mean_imp = norm_M.mean(axis=0)
-
-            kept_idx = [j for j in range(n_cand) if freq[j] >= consensus - 1e-12]
-            if len(kept_idx) < effective_min_features:
-                ranked = sorted(range(n_cand), key=lambda j: (-freq[j], -mean_imp[j], j))
-                kept_idx = sorted(ranked[:effective_min_features])
-
-            kept_set = set(kept_idx)
-            new_keys = [cur_keys[j] for j in range(n_cand) if j in kept_set]
-            pruned_keys = [cur_keys[j] for j in range(n_cand) if j not in kept_set]
-
-            state["last_round_stats"] = {
-                cur_keys[j]: {"consensus": float(freq[j]), "mean_importance": float(mean_imp[j]), "kept": j in kept_set}
-                for j in range(n_cand)
-            }
-            state["pruning_history"].append({
-                "round": state["round"],
-                "n_trials_in_round": len(state["round_records"]),
-                "top_k_trials": [t[0] for t in top_trials],
-                "best_round_score": float(top_trials[0][1]),
-                "n_before": len(cur_keys),
-                "n_after": len(new_keys),
-                "n_pruned": len(pruned_keys),
-                "pruned_features": [candidate_meta[k]["label"] for k in pruned_keys],
-                "kept_features": [candidate_meta[k]["label"] for k in new_keys],
-            })
-
-            if verbose:
-                dropped_lbl = [candidate_meta[k]["label"] for k in pruned_keys]
-                print(
-                    f"[Round {state['round']} Prune] Best score: {top_trials[0][1]:.6f} | "
-                    f"Kept {len(new_keys)}/{len(cur_keys)} | Dropped ({len(pruned_keys)}): {dropped_lbl}"
-                )
-
-            state["active_keys"] = new_keys
-            state["round"] += 1
-            state["round_records"] = []
-            state["round_target"] = prune_interval
-
-            if early_stop and (len(pruned_keys) == 0 or len(new_keys) <= effective_min_features):
+        if not rollback:
+            # Unconditional pruning mode (legacy behavior, still bounded by pruning_mode / max_drop_ratio)
+            if len(cur_keys) <= effective_min_features:
+                state["pruning_frozen"] = True
+                _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, round_score, "converged", len(cur_keys), cur_keys, [])
+                if early_stop:
+                    study.stop()
+            else:
+                new_keys, pruned_keys, round_stats = _compute_prune_decision(cur_keys, top_trials, state["current_drop_ratio"])
+                state["last_round_stats"] = round_stats
+                state["active_keys"] = new_keys
+                _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, round_score, "pruned", len(cur_keys), new_keys, pruned_keys)
                 if verbose:
-                    print(f"[Round {state['round'] - 1}] Early stopping triggered (converged or reached min_features).")
-                study.stop()
+                    dropped_lbl = [candidate_meta[k]["label"] for k in pruned_keys]
+                    print(f"[Round {state['round']} Prune] Best score: {best_round_score:.6f} | Kept {len(new_keys)}/{len(cur_keys)} | Dropped ({len(pruned_keys)}): {dropped_lbl}")
+                if len(pruned_keys) == 0 or len(new_keys) <= effective_min_features:
+                    state["pruning_frozen"] = True
+                    if early_stop:
+                        if verbose:
+                            print(f"[Round {state['round']}] Early stopping triggered (converged or reached min_features).")
+                        study.stop()
+        else:
+            # CV-gated rollback + patience state machine
+            if not state["pending_prune"]:
+                # Baseline round: establish the initial checkpoint before any pruning cut
+                state["accepted_keys"] = list(cur_keys)
+                state["accepted_score"] = round_score
+                state["accepted_round"] = state["round"]
+                state["accepted_top_trials"] = list(top_trials)
+                state["accepted_imp_map"] = dict(top_trials[0][2])
 
+                if len(cur_keys) <= effective_min_features:
+                    _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "baseline_converged", len(cur_keys), cur_keys, [])
+                    state["pruning_frozen"] = True
+                    if early_stop:
+                        study.stop()
+                else:
+                    new_keys, pruned_keys, round_stats = _compute_prune_decision(cur_keys, top_trials, state["current_drop_ratio"])
+                    state["last_round_stats"] = round_stats
+                    if len(pruned_keys) == 0:
+                        _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "baseline_converged", len(cur_keys), cur_keys, [])
+                        state["pruning_frozen"] = True
+                        if verbose:
+                            print(f"[Round {state['round']} Baseline] Score: {round_score:.6f} | All {len(cur_keys)} features retained — pruning converged.")
+                        if early_stop:
+                            study.stop()
+                    else:
+                        _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "baseline", len(cur_keys), new_keys, pruned_keys)
+                        state["active_keys"] = new_keys
+                        state["pending_prune"] = True
+                        state["last_pruned_keys"] = pruned_keys
+                        if verbose:
+                            dropped_lbl = [candidate_meta[k]["label"] for k in pruned_keys]
+                            print(f"[Round {state['round']} Prune] Score: {round_score:.6f} | Proposed {len(new_keys)}/{len(cur_keys)} | Dropped ({len(pruned_keys)}): {dropped_lbl}")
+            else:
+                # Verification round: compare current subset's CV score against accepted checkpoint
+                denom = abs(state["accepted_score"]) if state["accepted_score"] != 0.0 else 1.0
+                rel_change = (round_score - state["accepted_score"]) / denom
+                passed_gate = rel_change <= degradation_tol + 1e-12
+
+                if passed_gate:
+                    # Anchor checkpoint score to min(accepted, current) to prevent gradual drift
+                    state["accepted_keys"] = list(cur_keys)
+                    state["accepted_score"] = min(state["accepted_score"], round_score)
+                    state["accepted_round"] = state["round"]
+                    state["accepted_top_trials"] = list(top_trials)
+                    state["accepted_imp_map"] = dict(top_trials[0][2])
+                    state["no_improve_rounds"] = 0
+                    state["current_drop_ratio"] = max_drop_ratio
+
+                    if len(cur_keys) <= effective_min_features:
+                        _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "accepted_converged", len(cur_keys), cur_keys, [])
+                        state["pruning_frozen"] = True
+                        state["pending_prune"] = False
+                        state["last_pruned_keys"] = []
+                        if verbose:
+                            print(f"[Round {state['round']} Accepted] Score: {round_score:.6f} | Reached min_features ({len(cur_keys)}) — freezing.")
+                        if early_stop:
+                            study.stop()
+                    else:
+                        new_keys, pruned_keys, round_stats = _compute_prune_decision(cur_keys, top_trials, state["current_drop_ratio"])
+                        state["last_round_stats"] = round_stats
+                        if len(pruned_keys) == 0:
+                            _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "accepted_converged", len(cur_keys), cur_keys, [])
+                            state["pruning_frozen"] = True
+                            state["pending_prune"] = False
+                            state["last_pruned_keys"] = []
+                            if verbose:
+                                print(f"[Round {state['round']} Accepted] Score: {round_score:.6f} | Kept {len(cur_keys)}/{len(cur_keys)} — pruning converged.")
+                            if early_stop:
+                                study.stop()
+                        else:
+                            _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "accepted", len(cur_keys), new_keys, pruned_keys)
+                            state["active_keys"] = new_keys
+                            state["pending_prune"] = True
+                            state["last_pruned_keys"] = pruned_keys
+                            if verbose:
+                                dropped_lbl = [candidate_meta[k]["label"] for k in pruned_keys]
+                                print(f"[Round {state['round']} Accepted & Pruned] Score: {round_score:.6f} | Proposed {len(new_keys)}/{len(cur_keys)} | Dropped ({len(pruned_keys)}): {dropped_lbl}")
+                else:
+                    # CV degraded beyond tolerance: roll back to the last accepted checkpoint
+                    state["no_improve_rounds"] += 1
+                    checkpoint_keys = list(state["accepted_keys"])
+                    can_retry = (
+                        state["no_improve_rounds"] < patience
+                        and len(state["last_pruned_keys"]) > 1
+                        and len(checkpoint_keys) > effective_min_features
+                    )
+
+                    retried = False
+                    if can_retry:
+                        max_n_retry = max(1, len(state["last_pruned_keys"]) // 2)
+                        if state["current_drop_ratio"] is not None:
+                            state["current_drop_ratio"] = max(0.05, state["current_drop_ratio"] * 0.5)
+                        retry_new_keys, retry_pruned_keys, retry_stats = _compute_prune_decision(
+                            checkpoint_keys,
+                            state["accepted_top_trials"],
+                            state["current_drop_ratio"],
+                            max_n_drop=max_n_retry,
+                        )
+                        if len(retry_pruned_keys) > 0 and set(retry_new_keys) != set(cur_keys):
+                            state["last_round_stats"] = retry_stats
+                            _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "rolled_back_retry", len(cur_keys), retry_new_keys, retry_pruned_keys)
+                            state["active_keys"] = retry_new_keys
+                            state["pending_prune"] = True
+                            state["last_pruned_keys"] = retry_pruned_keys
+                            retried = True
+                            if verbose:
+                                dropped_lbl = [candidate_meta[k]["label"] for k in retry_pruned_keys]
+                                print(
+                                    f"[Round {state['round']} Rollback & Retry ({state['no_improve_rounds']}/{patience})] "
+                                    f"Score {round_score:.6f} > checkpoint {state['accepted_score']:.6f} | "
+                                    f"Restored {len(checkpoint_keys)} & retrying gentler cut -> {len(retry_new_keys)} | Dropped ({len(retry_pruned_keys)}): {dropped_lbl}"
+                                )
+
+                    if not retried:
+                        state["active_keys"] = checkpoint_keys
+                        state["pruning_frozen"] = True
+                        state["pending_prune"] = False
+                        state["last_pruned_keys"] = []
+                        _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "rolled_back_frozen", len(cur_keys), checkpoint_keys, [])
+                        if verbose:
+                            print(
+                                f"[Round {state['round']} Rollback & Freeze] Score {round_score:.6f} > checkpoint {state['accepted_score']:.6f} | "
+                                f"Restored {len(checkpoint_keys)} features and locked feature set."
+                            )
+                        if early_stop:
+                            if verbose:
+                                print(f"[Round {state['round']}] Early stopping triggered after rollback.")
+                            study.stop()
+
+        state["round"] += 1
+        state["round_records"] = []
+        state["round_target"] = prune_interval
+
+    # ── 7. Run Optuna study & finalize outputs ───────────────────────────────
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     study = optuna.create_study(
         direction="minimize",
@@ -1710,19 +2155,39 @@ def optuna_feature_selection(
     other_args = {k: best_results.pop(k) for k in list(best_results.keys()) if k in _forecaster_keys}
     best_hparams = best_results
 
-    final_exogs_all, final_lags, final_transform_objs = _active_components(state["active_keys"])
+    # If the study ended mid-round while an unverified prune was active, verify any
+    # partial round scores against the accepted checkpoint; revert if unverified/worse.
+    final_keys = list(state["active_keys"])
+    if rollback and state["pending_prune"]:
+        partial_ok = False
+        if state["round_records"] and state["accepted_score"] is not None:
+            partial_scores = sorted(r[1] for r in state["round_records"])
+            partial_top = partial_scores[:top_k]
+            partial_score = float(partial_top[0]) if round_score_agg == "best" else float(np.mean(partial_top))
+            denom = abs(state["accepted_score"]) if state["accepted_score"] != 0.0 else 1.0
+            partial_ok = ((partial_score - state["accepted_score"]) / denom) <= degradation_tol + 1e-12
+        if not partial_ok:
+            final_keys = list(state["accepted_keys"])
+
+    final_exogs_all, final_lags, final_transform_objs = _active_components(final_keys)
     final_exogs = [c for c in final_exogs_all if c in cand_exog_set]
     final_transforms = [
         t.get_name() if hasattr(t, "get_name") else _transform_col_name(t)
         for t in final_transform_objs
     ]
 
+    # Fall back to the accepted round's importance map if best_trial came from the
+    # frozen hyperparameter fine-tuning phase (where importance extraction was skipped).
     best_imp_map = best_trial.user_attrs.get("fold_avg_imp", {})
+    if not best_imp_map and state["accepted_imp_map"]:
+        best_imp_map = state["accepted_imp_map"]
     last_stats = state["last_round_stats"] or {}
-    final_key_set = set(state["active_keys"])
+    final_key_set = set(final_keys)
 
     imp_rows = []
     for feat_name, imp_val in best_imp_map.items():
+        if feat_name in shadow_col_set:
+            continue  # Never expose internal synthetic shadow probes
         if feat_name in candidate_meta:
             ftype = candidate_meta[feat_name]["type"]
             flabel = candidate_meta[feat_name]["label"]
@@ -1739,11 +2204,16 @@ def optuna_feature_selection(
             "last_round_consensus": last_stats[feat_name]["consensus"] if feat_name in last_stats else np.nan,
             "survived_final": survived,
         })
-    feature_importance_df = (
-        pd.DataFrame(imp_rows)
-        .sort_values("mean_importance", ascending=False)
-        .reset_index(drop=True)
-    )
+    if imp_rows:
+        feature_importance_df = (
+            pd.DataFrame(imp_rows)
+            .sort_values("mean_importance", ascending=False)
+            .reset_index(drop=True)
+        )
+    else:
+        feature_importance_df = pd.DataFrame(
+            columns=["feature", "column", "type", "mean_importance", "last_round_consensus", "survived_final"]
+        )
 
     pruning_history_df = pd.DataFrame(state["pruning_history"])
 
@@ -1753,6 +2223,7 @@ def optuna_feature_selection(
         trials_data.append({
             "trial_number": t.number,
             "round": t.user_attrs.get("round", np.nan),
+            "frozen_phase": t.user_attrs.get("frozen_phase", False),
             "score": t.value,
             "state": t.state.name,
             "n_features": t.user_attrs.get("n_features", np.nan),

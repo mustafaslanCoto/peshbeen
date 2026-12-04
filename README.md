@@ -98,8 +98,14 @@ feed into a decision. Its advantages:
   reported.
 
 - **🧰 Batteries included.** Automatic lag and rolling/expanding feature
-  generation, Box-Cox stabilisation, Optuna tuning, forward/backward
-  feature selection, a built-in metric-optimised ensemble
+  generation, Box-Cox stabilisation, Optuna hyperparameter tuning
+  ([`optuna_tune`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_tune),
+  [`optuna_tune_multi`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_tune_multi)),
+  iterative Optuna and stepwise feature selection
+  ([`optuna_feature_selection`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_feature_selection),
+  [`forward_feature_selection`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#forward_feature_selection),
+  [`backward_feature_selection`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#backward_feature_selection)),
+  a built-in metric-optimised ensemble
   ([`pesh`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/herne_pesh.html#pesh)),
   and ready-to-use datasets (including real healthcare operations
   series).
@@ -225,9 +231,13 @@ The advantages above, in detail:
     paths), and is accessed via `calibrate()` + `conformal_quantiles()`.
 
 - **Hyperparameter Tuning & Feature Selection:** Built-in hyperparameter
-  tuning with Optuna, plus forward/backward feature selection, so you
-  can optimise both model configuration and the feature set with minimal
-  effort.
+  tuning with Optuna
+  ([`optuna_tune`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_tune),
+  [`optuna_tune_multi`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_tune_multi)),
+  plus iterative Optuna consensus pruning
+  ([`optuna_feature_selection`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_feature_selection))
+  and forward/backward feature selection, so you can optimise both model
+  configuration and the feature set with minimal effort.
 
 - **Built-in Ensemble
   ([`pesh`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/herne_pesh.html#pesh)):**
