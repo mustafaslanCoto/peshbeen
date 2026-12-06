@@ -827,5 +827,8 @@ class ml_multi_forecaster:
 
         return df_detailed
 
+    def get_name(self):
+        return "ml_multi_forecaster"
+
 # %% auto #0
 __all__ = ['ml_multi_forecaster']

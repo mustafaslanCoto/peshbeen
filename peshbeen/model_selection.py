@@ -2,7 +2,7 @@
 
 # %% auto #0
 __all__ = ['SplitTimeSeries', 'optuna_tune', 'optuna_tune_multi', 'forward_feature_selection', 'backward_feature_selection',
-           'optuna_feature_selection']
+           'optuna_feature_selection', 'optuna_feature_selection_multi']
 
 # %% ../nbs/modules/03_model_selection.ipynb #623ad0b6
 import numpy as np
@@ -2246,6 +2246,1644 @@ def optuna_feature_selection(
         "best_exogs": list(best_trial.user_attrs["exogs"]),
         "best_transforms": list(best_trial.user_attrs["transforms"]),
         "best_transform_objects": list(best_trial.user_attrs["transform_objects"]),
+        "best_hparams": best_hparams,
+        "other_args": other_args,
+        "final_lags": final_lags,
+        "final_exogs": final_exogs,
+        "final_transforms": final_transforms,
+        "final_transform_objects": final_transform_objs,
+        "feature_importance_df": feature_importance_df,
+        "pruning_history": pruning_history_df,
+        "trials_df": trials_df,
+    }
+
+# %% ../nbs/modules/03_model_selection.ipynb #optuna_feature_selection_multi_export
+def optuna_feature_selection_multi(
+    model: Any,
+    df: pd.DataFrame,
+    cv_split: int,
+    test_size: int,
+    eval_metric: Callable,
+    param_space: Optional[Dict[str, Any]] = None,
+    target_series: Optional[Union[str, List[str]]] = None,
+    step_size: Optional[int] = None,
+    eval_num: int = 50,
+    multivariate: bool = False,
+    warm_up_steps: int = 10,
+    startup_trials: int = 5,
+    ref_series_id: Optional[str] = None,
+    transform_back: bool = True,
+    candidate_exog: Optional[Union[List[str], str]] = None,
+    select_lags: bool = True,
+    select_transforms: bool = True,
+    permanent_features: Optional[List[str]] = None,
+    top_k: int = 5,
+    prune_start: Optional[int] = None,
+    prune_interval: Optional[int] = None,
+    importance_threshold: float = 0.8,
+    consensus: float = 0.8,
+    min_features: int = 1,
+    min_lags_per_series: int = 0,
+    early_stop: bool = False,
+    importance_method: str = "auto",
+    importance_targets: str = "eval",
+    output_agg: str = "mean",
+    n_perm_repeats: int = 3,
+    pruning_mode: str = "pareto",
+    max_drop_ratio: Optional[float] = 0.3,
+    min_importance_ratio: float = 0.5,
+    n_shadow: int = 3,
+    shadow_agg: str = "max",
+    rollback: bool = True,
+    degradation_tol: float = 0.0,
+    patience: int = 2,
+    round_score_agg: str = "best",
+    eval_horizons: Optional[int] = None,
+    verbose: bool = False,
+    random_state: Optional[int] = 42,
+) -> Dict[str, Any]:
+    """
+    Jointly optimize hyperparameters and iteratively prune exogenous features, per-series
+    lags, and lag transforms for multi-series and multi-output forecasting models using
+    Optuna and time-series cross-validation.
+
+    Designed for high-dimensional multi-series settings (e.g. 80 series x 7 lags = 560 lag
+    features plus exogenous variables), this function preserves `optuna_tune_multi` CV
+    semantics while providing full parity with `optuna_feature_selection`:
+    - `pruning_mode="pareto"`: Cumulative normalized importance cutoff (`importance_threshold`)
+      with `consensus` voting, bounded drop rate (`max_drop_ratio`), and uniform-share
+      protection (`min_importance_ratio`) to avoid geometric collapse.
+    - `pruning_mode="shadow"`: Boruta-style synthetic random noise probes (`n_shadow`,
+      `shadow_agg`) injected per fold with zero test leakage and excluded from all outputs.
+    - CV-gated `rollback` + `patience`: Every pruning cut is verified on the next round's
+      CV score. If CV degrades beyond `degradation_tol`, the feature set rolls back to the
+      last accepted checkpoint, halves drop aggressiveness, and retries up to `patience`
+      times before freezing the surviving feature set (either stopping via `early_stop=True`
+      or spending remaining trials fine-tuning hyperparameters without importance overhead).
+
+    Supports `ml_multi_output_forecaster` (wide), `ml_multi_forecaster` (long cross-series),
+    and `panel_forecaster` (long pooled panel).
+
+    Parameters
+    ----------
+    model : ml_multi_output_forecaster, ml_multi_forecaster, or panel_forecaster
+        Configured but unfitted forecasting model. Never mutated (except attaching
+        `trials_df` and `pruning_history_`).
+    df : pd.DataFrame
+        Wide-format DataFrame (time index, `target_cols`, optional exogenous columns) for
+        `ml_multi_output_forecaster`, or long-format panel DataFrame (time index, `id_col`,
+        `target_col`, optional exogenous columns) for `ml_multi_forecaster` / `panel_forecaster`.
+    cv_split : int
+        Number of cross-validation splits.
+    test_size : int
+        Number of time steps in each forecast evaluation test fold.
+    eval_metric : Callable
+        Metric function to minimize (e.g. `MAE`, `RMSE`, `MSE`, `MASE`).
+    param_space : dict, optional
+        Optional Optuna hyperparameter search space mapping parameter names to callables
+        taking `trial`. Must not contain `'lags'` when `select_lags=True` or `'lag_transform'`
+        when `select_transforms=True`. For `MultiOutputRegressor`, unprefixed estimator
+        parameters are automatically prefixed with `estimator__`.
+    target_series : str or list of str, optional
+        Specific series ID(s) or target column(s) to optimize CV accuracy for. Defaults to
+        all series.
+    step_size : int, optional
+        Step size between CV folds. Defaults to `test_size`.
+    eval_num : int, default 50
+        Total number of Optuna trials to run.
+    multivariate : bool, default False
+        If True, enables multivariate TPE sampling.
+    warm_up_steps : int, default 10
+        Number of initial CV folds before `MedianPruner` may prune a trial.
+    startup_trials : int, default 5
+        Number of startup trials for `MedianPruner` and `TPESampler`.
+    ref_series_id : str, optional
+        Series ID used for date-based CV splitting in long-format models (defaults to the
+        series with fewest observations).
+    transform_back : bool, default True
+        If True, evaluates forecasts on original scale; if False (long-format models),
+        scales `y_true` and `y_pred` via fitted `target_scaler` before scoring.
+    candidate_exog : list of str or "all", optional
+        Exogenous columns eligible for pruning. If `None`, exogenous columns are not pruned.
+        If `"all"`, all non-target/non-ID columns in `df` (except `permanent_features`) are
+        prunable candidates.
+    select_lags : bool, default True
+        Whether lags configured on `model` are eligible for pruning.
+    select_transforms : bool, default True
+        Whether lag transforms configured on `model` are eligible for pruning.
+    permanent_features : list of str, optional
+        Feature names (exogenous column names, lag names like `'<series>_lag_1'` or `'lag_1'`,
+        or transform names like `'<series>:<transform_name>'`) that must never be pruned.
+    top_k : int, default 5
+        Number of best completed trials per round used to vote on surviving features.
+    prune_start : int, optional
+        Completed trials required before the first pruning round. Defaults to
+        `max(startup_trials, top_k)`.
+    prune_interval : int, optional
+        Completed trials required between subsequent pruning rounds. Defaults to `prune_start`.
+    importance_threshold : float, default 0.8
+        Cumulative normalized importance cutoff (0 < threshold <= 1.0) in `"pareto"` mode.
+    consensus : float, default 0.8
+        Minimum fraction of `top_k` trials (0 < consensus <= 1.0) in which a feature must
+        pass the round criterion to survive.
+    min_features : int, default 1
+        Minimum number of candidate features to retain after pruning.
+    min_lags_per_series : int, default 0
+        Minimum number of lags retained per series (that originally had lags) in cross-series
+        models (`ml_multi_output_forecaster`, `ml_multi_forecaster`). Set to `0` to allow
+        uninformative series to drop all of their lags.
+    early_stop : bool, default False
+        If True, stops the Optuna study early once pruning converges, reaches `min_features`,
+        or exhausts `patience` after a rollback.
+    importance_method : {"auto", "native", "permutation", "oof_permutation"}, default "auto"
+        How feature importances are computed per fold.
+    importance_targets : {"eval", "all"}, default "eval"
+        Which target series contribute to importance extraction when `target_series` is a
+        subset (`"eval"` restricts to `target_series`; `"all"` aggregates across all targets).
+    output_agg : {"mean", "max"}, default "mean"
+        How scale-normalized per-target importances are aggregated across multiple outputs in
+        `ml_multi_output_forecaster` (`"mean"` suppresses single-output noise; `"max"` retains
+        features critical to at least one series).
+    n_perm_repeats : int, default 3
+        Number of permutation repeats per logical feature when permutation importance is used.
+    pruning_mode : {"pareto", "shadow"}, default "pareto"
+        Feature-filtering criterion (`"pareto"` or Boruta-style `"shadow"`).
+    max_drop_ratio : float, optional, default 0.3
+        Maximum fraction of active candidate features dropped per round (0 < max_drop_ratio <= 1.0).
+    min_importance_ratio : float, default 0.5
+        Uniform-share protection multiplier in `"pareto"` mode (`min_importance_ratio / n_active`).
+    n_shadow : int, default 3
+        Number of synthetic shadow noise features injected per fold in `"shadow"` mode.
+    shadow_agg : {"max", "median", "mean"}, default "max"
+        Statistic used to aggregate shadow importances into the noise floor.
+    rollback : bool, default True
+        If True, verifies every pruning step on the next round's CV score and rolls back on
+        degradation beyond `degradation_tol`.
+    degradation_tol : float, default 0.0
+        Maximum relative CV score degradation allowed when accepting a smaller feature subset.
+    patience : int, default 2
+        Number of failed/rolled-back pruning attempts allowed before freezing.
+    round_score_agg : {"best", "top_k_mean"}, default "best"
+        How a round's CV score is summarized for the rollback gate.
+    eval_horizons : int, optional
+        Starting horizon (1-indexed) for metric evaluation (`1 <= eval_horizons < test_size`).
+    verbose : bool, default False
+        If True, prints per-trial progress and round-by-round pruning/rollback summaries.
+    random_state : int, optional, default 42
+        Random seed for Optuna's `TPESampler`, shadow generation, and permutation importance.
+
+    Returns
+    -------
+    dict
+        Dictionary containing `best_score`, `best_trial`, `best_round`, `best_lags`,
+        `best_exogs`, `best_transforms`, `best_transform_objects`, `best_hparams`,
+        `other_args`, `final_lags`, `final_exogs`, `final_transforms`,
+        `final_transform_objects`, `feature_importance_df`, `pruning_history`,
+        and `trials_df`.
+    """
+    try:
+        import optuna
+    except ImportError:
+        raise ImportError("optuna is required for hyperparameter optimization. Install with `pip install optuna`.")
+
+    # ── 1. Validate model & arguments ────────────────────────────────────────
+    model_name = model.get_name() if hasattr(model, "get_name") else model.__class__.__name__
+    supported_models = ("ml_multi_output_forecaster", "ml_multi_forecaster", "panel_forecaster")
+    if model_name not in supported_models:
+        raise ValueError(
+            f"optuna_feature_selection_multi supports {supported_models}, got '{model_name}'. "
+            "Use `optuna_feature_selection` for univariate models or `optuna_tune_multi` for VAR/MS-VAR."
+        )
+
+    is_wide = model_name == "ml_multi_output_forecaster"
+    is_cross_series = model_name in ("ml_multi_output_forecaster", "ml_multi_forecaster")
+    is_panel = model_name == "panel_forecaster"
+
+    if eval_horizons is not None and (eval_horizons < 1 or test_size <= eval_horizons):
+        raise ValueError(f"eval_horizons must be >= 1 and less than test_size ({test_size}).")
+
+    param_space = {} if param_space is None else dict(param_space)
+    if "lags" in param_space and select_lags:
+        raise ValueError(
+            "Cannot tune 'lags' in param_space while select_lags=True. Set select_lags=False or remove 'lags' from param_space."
+        )
+    if "lag_transform" in param_space and select_transforms:
+        raise ValueError(
+            "Cannot tune 'lag_transform' in param_space while select_transforms=True. "
+            "Set select_transforms=False or remove 'lag_transform' from param_space."
+        )
+
+    if not (0.0 < importance_threshold <= 1.0):
+        raise ValueError("importance_threshold must be in (0, 1.0].")
+    if not (0.0 < consensus <= 1.0):
+        raise ValueError("consensus must be in (0, 1.0].")
+    if top_k < 1:
+        raise ValueError("top_k must be >= 1.")
+    if min_features < 0:
+        raise ValueError("min_features must be >= 0.")
+    if min_lags_per_series < 0:
+        raise ValueError("min_lags_per_series must be >= 0.")
+    if eval_num < 1:
+        raise ValueError("eval_num must be >= 1.")
+    if importance_method not in ("auto", "native", "permutation", "oof_permutation"):
+        raise ValueError("importance_method must be one of 'auto', 'native', 'permutation', or 'oof_permutation'.")
+    if importance_targets not in ("eval", "all"):
+        raise ValueError("importance_targets must be either 'eval' or 'all'.")
+    if output_agg not in ("mean", "max"):
+        raise ValueError("output_agg must be either 'mean' or 'max'.")
+    if n_perm_repeats < 1:
+        raise ValueError("n_perm_repeats must be >= 1.")
+    if pruning_mode not in ("pareto", "shadow"):
+        raise ValueError("pruning_mode must be either 'pareto' or 'shadow'.")
+    if max_drop_ratio is not None and not (0.0 < max_drop_ratio <= 1.0):
+        raise ValueError("max_drop_ratio must be None or in (0, 1.0].")
+    if min_importance_ratio < 0.0:
+        raise ValueError("min_importance_ratio must be >= 0.0.")
+    if n_shadow < 1:
+        raise ValueError("n_shadow must be >= 1.")
+    if shadow_agg not in ("max", "median", "mean"):
+        raise ValueError("shadow_agg must be one of 'max', 'median', or 'mean'.")
+    if degradation_tol < 0.0:
+        raise ValueError("degradation_tol must be >= 0.0.")
+    if patience < 1:
+        raise ValueError("patience must be >= 1.")
+    if round_score_agg not in ("best", "top_k_mean"):
+        raise ValueError("round_score_agg must be either 'best' or 'top_k_mean'.")
+
+    prune_start = max(startup_trials, top_k) if prune_start is None else prune_start
+    prune_interval = prune_start if prune_interval is None else prune_interval
+    if prune_start < top_k:
+        raise ValueError(f"prune_start ({prune_start}) must be >= top_k ({top_k}).")
+    if prune_interval < top_k:
+        raise ValueError(f"prune_interval ({prune_interval}) must be >= top_k ({top_k}).")
+
+    dfc = df.copy()
+    if is_wide:
+        id_col = None
+        target_col = None
+        series_ids = list(model.target_cols)
+        missing_targets = [c for c in series_ids if c not in dfc.columns]
+        if missing_targets:
+            raise ValueError(f"Target columns {missing_targets} not found in df.")
+        ref_df = dfc
+    else:
+        dfc = dfc.sort_index(kind="stable")
+        id_col = model.id_col
+        target_col = model.target_col
+        if id_col not in dfc.columns or target_col not in dfc.columns:
+            raise ValueError(f"Columns '{id_col}' and '{target_col}' must exist in df.")
+        series_ids = sorted(dfc[id_col].unique().tolist())
+        if ref_series_id is None:
+            ref_series_id = min(series_ids, key=lambda s: len(dfc[dfc[id_col] == s]))
+        elif ref_series_id not in series_ids:
+            raise ValueError(f"ref_series_id '{ref_series_id}' not found in {series_ids}.")
+        ref_df = dfc[dfc[id_col] == ref_series_id]
+
+    if target_series is None:
+        eval_series_list = list(series_ids)
+    elif isinstance(target_series, str):
+        if target_series not in series_ids:
+            raise ValueError(f"Target series '{target_series}' not found in {series_ids}.")
+        eval_series_list = [target_series]
+    elif isinstance(target_series, list):
+        for s in target_series:
+            if s not in series_ids:
+                raise ValueError(f"Target series '{s}' not found in {series_ids}.")
+        eval_series_list = list(target_series)
+    else:
+        raise TypeError("target_series must be None, str, or list of str.")
+
+    eval_series_set = set(eval_series_list)
+    if is_wide:
+        imp_target_indices = (
+            [series_ids.index(s) for s in eval_series_list]
+            if importance_targets == "eval"
+            else list(range(len(series_ids)))
+        )
+    else:
+        imp_target_indices = []
+
+    permanent_set = set(permanent_features) if permanent_features is not None else set()
+    perm_rng = np.random.default_rng(random_state)
+
+    # ── 2. Build candidate & permanent feature registries ────────────────────
+    # Transform column names must match each forecaster's data_prep() verbatim so
+    # extracted importances map back 1-to-1 to the exact transform object.
+    def _mo_transform_col_name(orig_idx: int, func) -> str:
+        cls_name = func.__class__.__name__
+        if cls_name in ("expanding_std", "expanding_mean"):
+            return f"trg{orig_idx}_{cls_name}_shift_{func.shift}"
+        elif cls_name == "expanding_quantile":
+            return f"trg{orig_idx}_{cls_name}_shift_{func.shift}_q{func.quantile}"
+        elif cls_name == "rolling_quantile":
+            return f"trg{orig_idx}_{cls_name}_{func.window_size}_shift_{func.shift}_q{func.quantile}"
+        return f"trg{orig_idx}_{cls_name}_{func.window_size}_shift_{func.shift}"
+
+    def _long_transform_col_name(func, prefix: str = "") -> str:
+        fname = getattr(func, "__name__", func.__class__.__name__)
+        cname = f"{prefix}{fname}"
+        if hasattr(func, "shift"):
+            cname += f"_shift_{func.shift}"
+        if hasattr(func, "window_size"):
+            cname += f"_{func.window_size}"
+        if hasattr(func, "quantile"):
+            cname += f"_q{func.quantile}"
+        return cname
+
+    def _transform_label(func) -> str:
+        return func.get_name() if hasattr(func, "get_name") else _long_transform_col_name(func)
+
+    excluded_df_cols = set(series_ids) if is_wide else {id_col, target_col}
+    all_df_exog = [c for c in dfc.columns if c not in excluded_df_cols]
+
+    if candidate_exog is None:
+        cand_exog = []
+    elif isinstance(candidate_exog, str):
+        if candidate_exog != "all":
+            raise ValueError("candidate_exog string must be 'all' or pass a list of column names.")
+        cand_exog = [c for c in all_df_exog if c not in permanent_set]
+    else:
+        seen_exog = set()
+        cand_exog = []
+        for c in candidate_exog:
+            if c in excluded_df_cols:
+                raise ValueError(f"Column '{c}' is a target or ID column and cannot be in candidate_exog.")
+            if c not in dfc.columns:
+                raise ValueError(f"Candidate exogenous column '{c}' not found in df.")
+            if c not in seen_exog and c not in permanent_set:
+                seen_exog.add(c)
+                cand_exog.append(c)
+
+    cand_exog_set = set(cand_exog)
+    permanent_df_exog = [c for c in all_df_exog if c not in cand_exog_set]
+
+    active_keys: List[str] = []
+    candidate_meta: Dict[str, Dict[str, Any]] = {}
+    permanent_meta: Dict[str, Dict[str, Any]] = {}
+
+    for col in cand_exog:
+        active_keys.append(col)
+        candidate_meta[col] = {"type": "exog", "series": None, "value": col, "label": col}
+    for col in permanent_df_exog:
+        permanent_meta[col] = {"type": "permanent", "series": None, "label": col}
+    if not is_wide:
+        permanent_meta[id_col] = {"type": "permanent", "series": None, "label": id_col}
+
+    # Normalize & register lags and lag transforms per model architecture
+    permanent_lags_by_s: Dict[str, List[int]] = {s: [] for s in series_ids}
+    permanent_transforms_by_s: Dict[str, List[Any]] = {s: [] for s in series_ids}
+    orig_transform_key_order: List[str] = []
+    permanent_lags_panel: List[int] = []
+    permanent_transforms_panel: List[Any] = []
+    has_orig_lags = False
+
+    if is_cross_series:
+        raw_lags = getattr(model, "n_lag", None) if is_wide else getattr(model, "lags", None)
+        orig_lags_by_s: Dict[str, List[int]] = {s: [] for s in series_ids}
+        if isinstance(raw_lags, int):
+            orig_lags_by_s = {s: list(range(1, raw_lags + 1)) for s in series_ids}
+        elif isinstance(raw_lags, list):
+            clean_l = sorted(set(int(l) for l in raw_lags))
+            orig_lags_by_s = {s: list(clean_l) for s in series_ids}
+        elif isinstance(raw_lags, dict):
+            for s, v in raw_lags.items():
+                if s not in orig_lags_by_s:
+                    continue
+                if isinstance(v, int):
+                    orig_lags_by_s[s] = list(range(1, v + 1))
+                elif isinstance(v, list):
+                    orig_lags_by_s[s] = sorted(set(int(l) for l in v))
+
+        has_orig_lags = any(len(v) > 0 for v in orig_lags_by_s.values())
+        for s in series_ids:
+            for l in orig_lags_by_s[s]:
+                key = f"{s}_lag_{l}"
+                if select_lags and key not in permanent_set and str(l) not in permanent_set:
+                    active_keys.append(key)
+                    candidate_meta[key] = {"type": "lag", "series": s, "value": l, "label": key}
+                else:
+                    permanent_lags_by_s[s].append(l)
+                    permanent_meta[key] = {"type": "permanent", "series": s, "label": key}
+
+        raw_tf = getattr(model, "lag_transform", None)
+        if is_wide:
+            if isinstance(raw_tf, dict):
+                orig_transform_key_order = list(raw_tf.keys())
+                for orig_idx, col in enumerate(orig_transform_key_order):
+                    funcs = list(raw_tf.get(col) or [])
+                    for func in funcs:
+                        cname = _mo_transform_col_name(orig_idx, func)
+                        gname = _transform_label(func)
+                        lbl = f"{col}:{gname}"
+                        is_perm = (
+                            (not select_transforms)
+                            or cname in permanent_set
+                            or lbl in permanent_set
+                            or gname in permanent_set
+                        )
+                        if is_perm:
+                            permanent_transforms_by_s.setdefault(col, []).append(func)
+                            permanent_meta[cname] = {"type": "permanent", "series": col, "label": lbl}
+                        else:
+                            active_keys.append(cname)
+                            candidate_meta[cname] = {"type": "transform", "series": col, "value": func, "label": lbl}
+        else:
+            orig_transform_key_order = list(series_ids)
+            if isinstance(raw_tf, dict):
+                tf_by_s = {s: list(raw_tf.get(s) or []) for s in series_ids}
+            elif isinstance(raw_tf, list):
+                tf_by_s = {s: list(raw_tf) for s in series_ids}
+            else:
+                tf_by_s = {s: [] for s in series_ids}
+
+            for s in series_ids:
+                for func in tf_by_s[s]:
+                    cname = _long_transform_col_name(func, prefix=f"{s}_")
+                    gname = _transform_label(func)
+                    lbl = f"{s}:{gname}"
+                    is_perm = (
+                        (not select_transforms)
+                        or cname in permanent_set
+                        or lbl in permanent_set
+                        or gname in permanent_set
+                    )
+                    if is_perm:
+                        permanent_transforms_by_s[s].append(func)
+                        permanent_meta[cname] = {"type": "permanent", "series": s, "label": lbl}
+                    else:
+                        active_keys.append(cname)
+                        candidate_meta[cname] = {"type": "transform", "series": s, "value": func, "label": lbl}
+    else:
+        orig_lags = sorted(set(model._normalize_lags())) if hasattr(model, "_normalize_lags") else []
+        has_orig_lags = len(orig_lags) > 0
+        for l in orig_lags:
+            key = f"lag_{l}"
+            if select_lags and key not in permanent_set and str(l) not in permanent_set:
+                active_keys.append(key)
+                candidate_meta[key] = {"type": "lag", "series": None, "value": l, "label": key}
+            else:
+                permanent_lags_panel.append(l)
+                permanent_meta[key] = {"type": "permanent", "series": None, "label": key}
+
+        orig_transforms = list(model.lag_transform) if getattr(model, "lag_transform", None) is not None else []
+        for func in orig_transforms:
+            cname = _long_transform_col_name(func)
+            gname = _transform_label(func)
+            if select_transforms and cname not in permanent_set and gname not in permanent_set:
+                active_keys.append(cname)
+                candidate_meta[cname] = {"type": "transform", "series": None, "value": func, "label": gname}
+            else:
+                permanent_transforms_panel.append(func)
+                permanent_meta[cname] = {"type": "permanent", "series": None, "label": gname}
+
+    if len(active_keys) == 0:
+        raise ValueError(
+            "No candidate features available to prune. Provide `candidate_exog`, "
+            "or configure `lags` / `lag_transform` on `model` with `select_lags=True` / `select_transforms=True`."
+        )
+
+    total_perm_lags = (
+        sum(len(v) for v in permanent_lags_by_s.values()) if is_cross_series else len(permanent_lags_panel)
+    )
+    total_perm_tf = (
+        sum(len(v) for v in permanent_transforms_by_s.values()) if is_cross_series else len(permanent_transforms_panel)
+    )
+    n_permanent_features = len(permanent_df_exog) + total_perm_lags + total_perm_tf + (0 if is_wide else 1)
+    effective_min_features = min(
+        len(active_keys),
+        max(min_features, 1 if n_permanent_features == 0 else 0),
+    )
+
+    # Collision-free internal names for synthetic Boruta-style shadow noise columns
+    shadow_cols: List[str] = []
+    if pruning_mode == "shadow":
+        idx_s = 0
+        while len(shadow_cols) < n_shadow:
+            cand_name = f"__peshbeen_shadow_{idx_s}__"
+            if cand_name not in dfc.columns:
+                shadow_cols.append(cand_name)
+            idx_s += 1
+    shadow_col_set = set(shadow_cols)
+
+    # ── 3. Precompute CV folds, estimator & importance helpers ───────────────
+    # Precomputing positional fold indices and ground-truth arrays once outside
+    # Optuna's objective avoids repeated DataFrame filtering across 50+ trials x 80 series.
+    tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
+    precomputed_folds = []
+
+    if is_wide:
+        target_arrays = {s: dfc[s].to_numpy() for s in eval_series_list}
+        for train_idx, test_idx in tscv.split(ref_df):
+            precomputed_folds.append({
+                "train_idx": train_idx,
+                "test_idx": test_idx,
+                "H_fold": len(test_idx),
+                "y_true_by_s": {s: target_arrays[s][test_idx] for s in eval_series_list},
+                "y_train_by_s": {s: target_arrays[s][train_idx] for s in eval_series_list},
+            })
+    else:
+        for ref_train_idx, ref_test_idx in tscv.split(ref_df):
+            cutoff_date = ref_df.index[ref_train_idx[-1]]
+            test_dates = ref_df.index[ref_test_idx]
+            train_pos = np.flatnonzero(dfc.index <= cutoff_date)
+            test_pos = np.flatnonzero((dfc.index > cutoff_date) & (dfc.index <= test_dates[-1]))
+            tr_sub = dfc.iloc[train_pos]
+            te_sub = dfc.iloc[test_pos]
+            precomputed_folds.append({
+                "train_idx": train_pos,
+                "test_idx": test_pos,
+                "H_fold": len(test_dates),
+                "y_true_by_s": {s: te_sub.loc[te_sub[id_col] == s, target_col].to_numpy() for s in eval_series_list},
+                "y_train_by_s": {s: tr_sub.loc[tr_sub[id_col] == s, target_col].to_numpy() for s in eval_series_list},
+            })
+
+    _forecaster_keys = {
+        "lags", "lag_transform", "series_encoding", "difference", "seasonal_diff",
+        "trend", "pol_degree", "ets_params", "change_points", "box_cox",
+        "box_cox_biasadj", "target_scaler", "cat_variables", "categorical_encoder"
+    }
+
+    def _clone_unfitted_estimator(est):
+        try:
+            from sklearn.base import clone
+            return clone(est)
+        except Exception:
+            if hasattr(est, "get_params"):
+                return est.__class__(**est.get_params(deep=False))
+            return est
+
+    def _format_transform_names(tr_objs):
+        if tr_objs is None:
+            return None
+        if isinstance(tr_objs, list):
+            return [_transform_label(t) for t in tr_objs]
+        if isinstance(tr_objs, dict):
+            return {
+                col: ([_transform_label(t) for t in vals] if isinstance(vals, list) else vals)
+                for col, vals in tr_objs.items()
+            }
+        return _transform_label(tr_objs)
+
+    def _apply_wide_forecaster_params(model_, f_params: dict) -> None:
+        t_cols = model_.target_cols
+        for k, v in f_params.items():
+            if k == "lags":
+                if isinstance(v, int):
+                    model_.n_lag = {col: list(range(1, v + 1)) for col in t_cols}
+                elif isinstance(v, list):
+                    model_.n_lag = {col: v for col in t_cols}
+                elif isinstance(v, dict):
+                    model_.n_lag = {
+                        col: (list(range(1, val + 1)) if isinstance(val, int) else val)
+                        for col, val in v.items()
+                    }
+            elif k == "lag_transform":
+                model_.lag_transform = {col: v for col in t_cols} if isinstance(v, list) else v
+            elif k == "difference":
+                if isinstance(v, int) or v is None:
+                    model_.diffs = {col: (v if v != 0 else None) for col in t_cols}
+                elif isinstance(v, dict):
+                    model_.diffs = {col: v.get(col, None) for col in t_cols}
+            elif k == "seasonal_diff":
+                if isinstance(v, int) or v is None:
+                    model_.season_diffs = {col: (v if v != 0 else None) for col in t_cols}
+                elif isinstance(v, dict):
+                    model_.season_diffs = {col: v.get(col, None) for col in t_cols}
+            elif k == "trend":
+                model_.trend = {col: v for col in t_cols} if isinstance(v, str) else v
+            elif k == "pol_degree":
+                model_.pol = {col: v for col in t_cols} if isinstance(v, int) else {col: v.get(col, 1) for col in t_cols}
+            elif k == "change_points":
+                model_.cps = v
+            elif k == "box_cox":
+                if isinstance(v, bool):
+                    model_.box_cox = {col: v for col in t_cols}
+                    model_.lamdas = {col: None for col in t_cols}
+                elif isinstance(v, (float, int)):
+                    model_.box_cox = {col: True for col in t_cols}
+                    model_.lamdas = {col: v for col in t_cols}
+                elif isinstance(v, dict):
+                    model_.box_cox = {}
+                    model_.lamdas = {col: None for col in t_cols}
+                    for col, val in v.items():
+                        if isinstance(val, bool):
+                            model_.box_cox[col] = val
+                        else:
+                            model_.box_cox[col] = True
+                            model_.lamdas[col] = val
+            elif k == "box_cox_biasadj":
+                model_.biasadj = {col: v for col in t_cols} if isinstance(v, bool) else {col: v.get(col, False) for col in t_cols}
+            else:
+                setattr(model_, k, v)
+
+    def _attach_shadow_features(
+        train_df: pd.DataFrame,
+        test_df: pd.DataFrame,
+        source_cols: List[str],
+        rng: np.random.Generator,
+    ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """
+        Append synthetic shadow noise columns to train and test folds without test leakage.
+        """
+        tr_out = train_df.copy()
+        te_out = test_df.copy()
+        numeric_sources = [c for c in source_cols if pd.api.types.is_numeric_dtype(train_df[c])]
+        if not numeric_sources:
+            fallback_cols = series_ids if is_wide else [target_col]
+            numeric_sources = [c for c in fallback_cols if pd.api.types.is_numeric_dtype(train_df[c])]
+
+        n_tr, n_te = len(tr_out), len(te_out)
+        for j, sc in enumerate(shadow_cols):
+            if numeric_sources:
+                src_vals = train_df[numeric_sources[j % len(numeric_sources)]].to_numpy(dtype=float)
+                finite_vals = src_vals[np.isfinite(src_vals)]
+                if len(finite_vals) > 0 and float(np.std(finite_vals)) > 0.0:
+                    tr_out[sc] = rng.permutation(src_vals)
+                    te_out[sc] = rng.choice(finite_vals, size=n_te, replace=True)
+                    continue
+            tr_out[sc] = rng.standard_normal(n_tr)
+            te_out[sc] = rng.standard_normal(n_te)
+        return tr_out, te_out
+
+    def _map_cols_to_logical(
+        cols: List[str],
+        active_cat_vars: List[str],
+        use_cat_map: bool,
+        encoded_id_cols: List[str],
+        exact_non_cat_cols: set,
+    ) -> Tuple[List[str], Dict[str, List[int]]]:
+        """
+        Map encoded dummy columns (categorical exogs and encoded series IDs) back to their
+        logical feature names so grouped predictors are scored and pruned as a single unit.
+        Skips prefix matching for known exact non-categorical columns (e.g. numeric exog
+        'day_of_week' when a categorical column 'day' is one-hot encoded).
+        """
+        sorted_cats = sorted(active_cat_vars, key=len, reverse=True) if active_cat_vars else []
+        enc_id_set = set(encoded_id_cols) if encoded_id_cols else set()
+        logical_names: List[str] = []
+        groups: Dict[str, List[int]] = {}
+        for idx, col_name in enumerate(cols):
+            if not is_wide and col_name in enc_id_set:
+                logical_name = id_col
+            elif col_name in exact_non_cat_cols:
+                logical_name = col_name
+            else:
+                logical_name = col_name
+                if use_cat_map and col_name not in sorted_cats:
+                    for cat_col in sorted_cats:
+                        if col_name.startswith(f"{cat_col}_"):
+                            logical_name = cat_col
+                            break
+            logical_names.append(logical_name)
+            groups.setdefault(logical_name, []).append(idx)
+        return logical_names, groups
+
+    def _normalize_and_aggregate_rows(W: np.ndarray) -> np.ndarray:
+        """
+        Row-normalize an (M, P) importance matrix so every target series has equal weight
+        regardless of target scale, then aggregate across targets (`mean` or `max`).
+        """
+        W = np.maximum(np.asarray(W, dtype=float), 0.0)
+        row_sums = W.sum(axis=1, keepdims=True)
+        W_norm = np.divide(W, row_sums, out=np.zeros_like(W), where=row_sums > 0.0)
+        agg = W_norm.max(axis=0) if output_agg == "max" else W_norm.mean(axis=0)
+        total = float(agg.sum())
+        return agg / total if total > 0.0 else np.zeros_like(agg)
+
+    def _unwrap_pipeline(est, X_df: pd.DataFrame):
+        if hasattr(est, "steps") and isinstance(getattr(est, "steps", None), list) and len(est.steps) > 0:
+            if len(est.steps) > 1:
+                X_t = est[:-1].transform(X_df)
+                if X_t.shape[1] == X_df.shape[1]:
+                    X_out = (
+                        X_t if isinstance(X_t, pd.DataFrame)
+                        else pd.DataFrame(X_t, columns=X_df.columns, index=X_df.index)
+                    )
+                    return est.steps[-1][1], X_out, True
+                return est.steps[-1][1], X_df, False
+            return est.steps[0][1], X_df, True
+        return est, X_df, True
+
+    def _single_estimator_native_vec(est, X_df: pd.DataFrame) -> Optional[np.ndarray]:
+        target_est, X_for_std, can_use = _unwrap_pipeline(est, X_df)
+        if not can_use:
+            return None
+        imp = None
+        if hasattr(target_est, "feature_importances_"):
+            imp = np.asarray(target_est.feature_importances_, dtype=float).ravel()
+        elif hasattr(target_est, "coef_"):
+            coefs = np.abs(np.asarray(target_est.coef_, dtype=float).ravel())
+            x_std = X_for_std.std(ddof=0).to_numpy(dtype=float)
+            imp = coefs * np.where(np.isfinite(x_std), x_std, 0.0)
+        elif hasattr(target_est, "get_feature_importance"):
+            imp = np.asarray(target_est.get_feature_importance(), dtype=float).ravel()
+        if imp is None:
+            return None
+        imp = np.maximum(imp, 0.0)
+        total = float(imp.sum())
+        return imp / total if total > 0.0 else np.zeros_like(imp)
+
+    def _extract_native_vector(est, X_df: pd.DataFrame) -> Optional[np.ndarray]:
+        # MultiOutputRegressor (e.g. LGBMRegressor, HistGBR, SVR wrapped per target).
+        # Explicitly check class name so RandomForest/ExtraTrees (which also expose .estimators_)
+        # are not misclassified as per-target regressors.
+        if est.__class__.__name__ == "MultiOutputRegressor" and hasattr(est, "estimators_"):
+            idxs = imp_target_indices if (is_wide and imp_target_indices) else list(range(len(est.estimators_)))
+            rows = []
+            for ti in idxs:
+                v = _single_estimator_native_vec(est.estimators_[ti], X_df)
+                if v is None:
+                    return None
+                rows.append(v)
+            if not rows:
+                return None
+            return _normalize_and_aggregate_rows(np.vstack(rows))
+
+        target_est, X_for_std, can_use = _unwrap_pipeline(est, X_df)
+        if not can_use:
+            return None
+
+        if hasattr(target_est, "feature_importances_"):
+            imp = np.maximum(np.asarray(target_est.feature_importances_, dtype=float).ravel(), 0.0)
+            total = float(imp.sum())
+            return imp / total if total > 0.0 else np.zeros_like(imp)
+
+        if hasattr(target_est, "coef_"):
+            coef_arr = np.abs(np.asarray(target_est.coef_, dtype=float))
+            x_std = X_for_std.std(ddof=0).to_numpy(dtype=float)
+            x_std = np.where(np.isfinite(x_std), x_std, 0.0)
+            if coef_arr.ndim == 2:
+                idxs = imp_target_indices if (is_wide and imp_target_indices) else list(range(coef_arr.shape[0]))
+                W = coef_arr[idxs] * x_std[None, :]
+                return _normalize_and_aggregate_rows(W)
+            imp = np.maximum(coef_arr.ravel() * x_std, 0.0)
+            total = float(imp.sum())
+            return imp / total if total > 0.0 else np.zeros_like(imp)
+
+        if hasattr(target_est, "get_feature_importance"):
+            imp = np.maximum(np.asarray(target_est.get_feature_importance(), dtype=float).ravel(), 0.0)
+            total = float(imp.sum())
+            return imp / total if total > 0.0 else np.zeros_like(imp)
+
+        return None
+
+    def _grouped_permutation_importances(
+        est,
+        X_df: pd.DataFrame,
+        y_arr: np.ndarray,
+        col_groups: Dict[str, List[int]],
+        eval_mask: Optional[np.ndarray] = None,
+    ) -> Dict[str, float]:
+        """
+        Compute scale-invariant grouped MSE permutation importance per logical feature.
+        For multi-output wide models, computes variance-normalized delta-MSE across
+        `imp_target_indices` in a vectorized pass and aggregates via `output_agg`.
+        """
+        X_work = X_df.copy()
+        n_rows = len(X_work)
+        cols = list(X_df.columns)
+        raw_scores: Dict[str, float] = {}
+
+        if is_wide:
+            y_sub = np.asarray(y_arr[:, imp_target_indices], dtype=float)
+            y_var = np.maximum(np.var(y_sub, axis=0), 1e-12)
+            base_pred = np.asarray(est.predict(X_work), dtype=float)
+            if base_pred.ndim == 1:
+                base_pred = base_pred.reshape(-1, 1)
+            base_mse = np.mean((y_sub - base_pred[:, imp_target_indices]) ** 2, axis=0)
+
+            for logical_name, col_idxs in col_groups.items():
+                group_cols = [cols[idx] for idx in col_idxs]
+                orig_block = X_work[group_cols].copy()
+                acc = np.zeros(len(imp_target_indices), dtype=float)
+                for _ in range(n_perm_repeats):
+                    perm = perm_rng.permutation(n_rows)
+                    for c in group_cols:
+                        col_vals = orig_block[c].iloc[perm].to_numpy()
+                        if isinstance(orig_block[c].dtype, pd.CategoricalDtype):
+                            X_work[c] = pd.Categorical(col_vals, dtype=orig_block[c].dtype)
+                        else:
+                            X_work[c] = col_vals
+                    pred_p = np.asarray(est.predict(X_work), dtype=float)
+                    if pred_p.ndim == 1:
+                        pred_p = pred_p.reshape(-1, 1)
+                    perm_mse = np.mean((y_sub - pred_p[:, imp_target_indices]) ** 2, axis=0)
+                    acc += np.maximum(0.0, (perm_mse - base_mse) / y_var)
+                for c in group_cols:
+                    X_work[c] = orig_block[c]
+                per_target = acc / n_perm_repeats
+                raw_scores[logical_name] = float(np.max(per_target) if output_agg == "max" else np.mean(per_target))
+        else:
+            y_vec = np.asarray(y_arr, dtype=float).ravel()
+            base_pred = np.asarray(est.predict(X_work), dtype=float).ravel()
+            if eval_mask is not None and np.any(eval_mask):
+                y_eval = y_vec[eval_mask]
+                base_mse = float(np.mean((y_eval - base_pred[eval_mask]) ** 2))
+            else:
+                y_eval = y_vec
+                base_mse = float(np.mean((y_eval - base_pred) ** 2))
+                eval_mask = None
+
+            for logical_name, col_idxs in col_groups.items():
+                group_cols = [cols[idx] for idx in col_idxs]
+                orig_block = X_work[group_cols].copy()
+                acc = 0.0
+                for _ in range(n_perm_repeats):
+                    perm = perm_rng.permutation(n_rows)
+                    for c in group_cols:
+                        col_vals = orig_block[c].iloc[perm].to_numpy()
+                        if isinstance(orig_block[c].dtype, pd.CategoricalDtype):
+                            X_work[c] = pd.Categorical(col_vals, dtype=orig_block[c].dtype)
+                        else:
+                            X_work[c] = col_vals
+                    pred_p = np.asarray(est.predict(X_work), dtype=float).ravel()
+                    pred_eval = pred_p[eval_mask] if eval_mask is not None else pred_p
+                    acc += float(np.mean((y_eval - pred_eval) ** 2)) - base_mse
+                for c in group_cols:
+                    X_work[c] = orig_block[c]
+                raw_scores[logical_name] = max(0.0, acc / n_perm_repeats)
+
+        total = sum(raw_scores.values())
+        if total <= 0.0:
+            return {k: 0.0 for k in raw_scores}
+        return {k: v / total for k, v in raw_scores.items()}
+
+    def _fit_kwargs_for_estimator(fitted_model) -> dict:
+        if is_wide:
+            if getattr(fitted_model, "cat_encoder", None) is not None:
+                return {}
+            bname = getattr(fitted_model, "base_estimator_name", "")
+            cat_vars = getattr(fitted_model, "cat_variables", None)
+            if bname == "LGBMRegressor":
+                return {"categorical_feature": cat_vars}
+            if bname == "CatBoostRegressor":
+                return {"cat_features": cat_vars, "verbose": False}
+            return {}
+        else:
+            cat_cols = []
+            if getattr(fitted_model, "id_col_encoder", None) is None:
+                cat_cols.append(id_col)
+            if getattr(fitted_model, "cat_variables", None) is not None and getattr(fitted_model, "cat_encoder", None) is None:
+                cat_cols.extend([c for c in fitted_model.cat_variables if c in fitted_model.X_cols])
+            if not cat_cols:
+                return {}
+            mname = getattr(fitted_model, "model_name", "")
+            if mname == "LGBMRegressor":
+                return {"categorical_feature": cat_cols}
+            if mname == "CatBoostRegressor":
+                return {"cat_features": cat_cols, "verbose": False}
+            return {}
+
+    def _oof_perm_estimator(
+        fitted_model,
+        X_df: pd.DataFrame,
+        y_arr: np.ndarray,
+        col_groups: Dict[str, List[int]],
+        fallback_est,
+        eval_mask: Optional[np.ndarray] = None,
+    ) -> Dict[str, float]:
+        """
+        Chronological out-of-fold permutation importance.
+        For long-format panel models (whose X matrix is sorted by [id_col, time]),
+        splits strictly by sorted unique timestamps so every series is represented in
+        both the training prefix and the validation tail.
+        """
+        if is_wide:
+            n_rows = len(X_df)
+            if n_rows < 20:
+                return _grouped_permutation_importances(fallback_est, X_df, y_arr, col_groups)
+            val_len = max(5, min(max(test_size, int(0.15 * n_rows)), int(0.30 * n_rows), n_rows - 10))
+            X_tr, X_va = X_df.iloc[:-val_len], X_df.iloc[-val_len:]
+            y_tr, y_va = y_arr[:-val_len], y_arr[-val_len:]
+            va_eval_mask = None
+        else:
+            unique_times = X_df.index.unique().sort_values()
+            n_t = len(unique_times)
+            if n_t < 15:
+                return _grouped_permutation_importances(fallback_est, X_df, y_arr, col_groups, eval_mask=eval_mask)
+            val_t = max(3, min(max(test_size, int(0.15 * n_t)), int(0.30 * n_t), n_t - 8))
+            val_times = set(unique_times[-val_t:])
+            va_mask_t = X_df.index.isin(val_times)
+            if np.sum(~va_mask_t) < 10 or np.sum(va_mask_t) < 3:
+                return _grouped_permutation_importances(fallback_est, X_df, y_arr, col_groups, eval_mask=eval_mask)
+            X_tr, X_va = X_df.loc[~va_mask_t], X_df.loc[va_mask_t]
+            y_tr, y_va = y_arr[~va_mask_t], y_arr[va_mask_t]
+            va_eval_mask = eval_mask[va_mask_t] if eval_mask is not None else None
+
+        est_oof = _clone_unfitted_estimator(fitted_model.model)
+        fit_kwargs = _fit_kwargs_for_estimator(fitted_model)
+        est_oof.fit(X_tr, y_tr, **fit_kwargs)
+        return _grouped_permutation_importances(est_oof, X_va, y_va, col_groups, eval_mask=va_eval_mask)
+
+    known_non_cat_base = (
+        {k for k, m in candidate_meta.items() if m["type"] != "exog"}
+        | {k for k in permanent_meta.keys() if k in dfc.columns or "_lag_" in k or k.startswith("lag_") or "shift_" in k}
+        | shadow_col_set
+    )
+
+    def _extract_fold_importances(fitted_model, active_cat_vars: List[str], active_non_cat_exogs: List[str]) -> Dict[str, float]:
+        X_df = fitted_model.X
+        cols = list(X_df.columns)
+        use_cat_map = getattr(fitted_model, "cat_encoder", None) is not None and len(active_cat_vars) > 0
+        encoded_id_cols = list(getattr(fitted_model, "encoded_id_cols", [])) if not is_wide else []
+        exact_non_cat_cols = (
+            known_non_cat_base
+            | set(active_non_cat_exogs)
+            | set(getattr(fitted_model, "lag_names", []) or [])
+        )
+        logical_names, col_groups = _map_cols_to_logical(cols, active_cat_vars, use_cat_map, encoded_id_cols, exact_non_cat_cols)
+
+        y_arr = np.asarray(fitted_model.y, dtype=float)
+        eval_mask = None
+        if not is_wide and importance_targets == "eval" and target_series is not None:
+            panel_ids = getattr(fitted_model, "series_id_panel", None)
+            if panel_ids is not None and len(panel_ids) == len(X_df):
+                eval_mask = np.isin(panel_ids, eval_series_list)
+
+        if importance_method == "oof_permutation":
+            return _oof_perm_estimator(fitted_model, X_df, y_arr, col_groups, fitted_model.model_fit, eval_mask=eval_mask)
+        if importance_method == "permutation":
+            return _grouped_permutation_importances(fitted_model.model_fit, X_df, y_arr, col_groups, eval_mask=eval_mask)
+
+        native_vec = _extract_native_vector(fitted_model.model_fit, X_df)
+        if native_vec is not None:
+            agg: Dict[str, float] = {}
+            for lname, val in zip(logical_names, native_vec):
+                agg[lname] = agg.get(lname, 0.0) + float(val)
+            return agg
+
+        if importance_method == "native":
+            raise ValueError(
+                f"Base estimator '{fitted_model.model_fit.__class__.__name__}' does not expose native `feature_importances_` "
+                "or `coef_` (or alters feature dimensionality in a Pipeline). Use `importance_method='auto'`, "
+                "`'permutation'`, or `'oof_permutation'`."
+            )
+        return _grouped_permutation_importances(fitted_model.model_fit, X_df, y_arr, col_groups, eval_mask=eval_mask)
+
+    # ── 4. Pruning state machine & decision engine ───────────────────────────
+    state = {
+        "round": 0,
+        "round_target": prune_start,
+        "round_records": [],
+        "active_keys": list(active_keys),
+        "accepted_keys": list(active_keys),
+        "accepted_score": None,
+        "accepted_round": 0,
+        "accepted_top_trials": None,
+        "accepted_imp_map": None,
+        "current_drop_ratio": max_drop_ratio,
+        "no_improve_rounds": 0,
+        "pruning_frozen": False,
+        "pending_prune": False,
+        "last_pruned_keys": [],
+        "pruning_history": [],
+        "last_round_stats": None,
+    }
+
+    def _active_components(keys: List[str]):
+        key_set = set(keys)
+        cur_exogs = [c for c in all_df_exog if c in permanent_df_exog or c in key_set]
+        if is_cross_series:
+            cur_lags: Dict[str, List[int]] = {s: list(permanent_lags_by_s[s]) for s in series_ids}
+            tf_keys = orig_transform_key_order if orig_transform_key_order else series_ids
+            cur_transforms: Dict[str, List[Any]] = {k: list(permanent_transforms_by_s.get(k, [])) for k in tf_keys}
+            for k in keys:
+                meta = candidate_meta[k]
+                if meta["type"] == "lag":
+                    cur_lags[meta["series"]].append(meta["value"])
+                elif meta["type"] == "transform":
+                    cur_transforms.setdefault(meta["series"], []).append(meta["value"])
+            for s in cur_lags:
+                cur_lags[s] = sorted(set(cur_lags[s]))
+            return cur_exogs, cur_lags, cur_transforms
+        else:
+            cur_lags_l = sorted(
+                list(permanent_lags_panel) + [candidate_meta[k]["value"] for k in keys if candidate_meta[k]["type"] == "lag"]
+            )
+            cur_transforms_l = list(permanent_transforms_panel) + [
+                candidate_meta[k]["value"] for k in keys if candidate_meta[k]["type"] == "transform"
+            ]
+            return cur_exogs, cur_lags_l, cur_transforms_l
+
+    def _compute_prune_decision(
+        cur_keys: List[str],
+        top_trials: List[Tuple[int, float, Dict[str, float]]],
+        drop_ratio: Optional[float],
+        max_n_drop: Optional[int] = None,
+    ) -> Tuple[List[str], List[str], Dict[str, Dict[str, Any]]]:
+        n_cand = len(cur_keys)
+        n_top = len(top_trials)
+        M = np.array(
+            [[max(0.0, rec_imp.get(k, 0.0)) for k in cur_keys] for _, _, rec_imp in top_trials],
+            dtype=float,
+        )
+
+        # Row-normalize across currently active candidates
+        row_sums = M.sum(axis=1, keepdims=True)
+        norm_M = np.divide(M, row_sums, out=np.zeros_like(M), where=row_sums > 0.0)
+
+        selected_mask = np.zeros((n_top, n_cand), dtype=bool)
+        if pruning_mode == "shadow":
+            for i, (_, _, rec_imp) in enumerate(top_trials):
+                s_vals = np.array([max(0.0, rec_imp.get(sc, 0.0)) for sc in shadow_cols], dtype=float)
+                if len(s_vals) == 0:
+                    noise_floor = 0.0
+                elif shadow_agg == "max":
+                    noise_floor = float(np.max(s_vals))
+                elif shadow_agg == "median":
+                    noise_floor = float(np.median(s_vals))
+                else:
+                    noise_floor = float(np.mean(s_vals))
+                selected_mask[i] = M[i] > noise_floor
+        else:
+            for i in range(n_top):
+                w = norm_M[i]
+                if w.sum() <= 0.0:
+                    selected_mask[i, :] = True
+                    continue
+                order = np.argsort(-w)
+                cum = np.cumsum(w[order])
+                idx = min(int(np.searchsorted(cum, importance_threshold, side="left")), n_cand - 1)
+                thr = w[order[idx]]
+                selected_mask[i] = (w >= thr) & (w > 0.0)
+
+        freq = selected_mask.mean(axis=0)
+        mean_imp = norm_M.mean(axis=0)
+
+        uniform_floor = (
+            (min_importance_ratio / n_cand)
+            if (pruning_mode == "pareto" and min_importance_ratio > 0.0 and n_cand > 0)
+            else 0.0
+        )
+        initial_kept_set = {
+            j for j in range(n_cand)
+            if (freq[j] >= consensus - 1e-12) or (uniform_floor > 0.0 and mean_imp[j] >= uniform_floor)
+        }
+
+        # Enforce per-series minimum lags and ml_multi_forecaster's non-empty lag invariant
+        protected_idx = set()
+        if is_cross_series:
+            lag_idxs_by_s: Dict[str, List[int]] = {}
+            all_lag_idxs: List[int] = []
+            for j, k in enumerate(cur_keys):
+                if candidate_meta[k]["type"] == "lag":
+                    lag_idxs_by_s.setdefault(candidate_meta[k]["series"], []).append(j)
+                    all_lag_idxs.append(j)
+
+            if min_lags_per_series > 0:
+                for s, s_idxs in lag_idxs_by_s.items():
+                    need = max(0, min_lags_per_series - len(permanent_lags_by_s.get(s, [])))
+                    if need > 0 and s_idxs:
+                        s_ranked = sorted(s_idxs, key=lambda j: (-freq[j], -mean_imp[j], j))
+                        protected_idx.update(s_ranked[:min(need, len(s_ranked))])
+
+            if model_name == "ml_multi_forecaster" and total_perm_lags == 0 and all_lag_idxs:
+                # ml_multi_forecaster.data_prep() calls np.column_stack over all lags and
+                # raises ValueError if zero lags remain panel-wide.
+                surviving_lags = [j for j in all_lag_idxs if (j in initial_kept_set or j in protected_idx)]
+                if not surviving_lags:
+                    best_lag_j = max(all_lag_idxs, key=lambda j: (freq[j], mean_imp[j], -j))
+                    protected_idx.add(best_lag_j)
+
+        initial_kept_set.update(protected_idx)
+
+        drop_candidates = [j for j in range(n_cand) if j not in initial_kept_set]
+        allowed_drops = max(0, n_cand - effective_min_features)
+        if drop_ratio is not None and n_cand > effective_min_features:
+            allowed_drops = min(allowed_drops, max(1, int(np.floor(n_cand * drop_ratio))))
+        if max_n_drop is not None:
+            allowed_drops = min(allowed_drops, max(0, int(max_n_drop)))
+
+        if len(drop_candidates) > allowed_drops:
+            drop_candidates.sort(key=lambda j: (freq[j], mean_imp[j], -j))
+            final_drop_set = set(drop_candidates[:allowed_drops])
+        else:
+            final_drop_set = set(drop_candidates)
+
+        kept_idx = [j for j in range(n_cand) if j not in final_drop_set]
+        if len(kept_idx) < effective_min_features:
+            ranked = sorted(range(n_cand), key=lambda j: (-freq[j], -mean_imp[j], j))
+            kept_idx = sorted(ranked[:effective_min_features])
+
+        kept_set = set(kept_idx)
+        new_keys = [cur_keys[j] for j in range(n_cand) if j in kept_set]
+        pruned_keys = [cur_keys[j] for j in range(n_cand) if j not in kept_set]
+        round_stats = {
+            cur_keys[j]: {"consensus": float(freq[j]), "mean_importance": float(mean_imp[j]), "kept": j in kept_set}
+            for j in range(n_cand)
+        }
+        return new_keys, pruned_keys, round_stats
+
+    def _record_history(
+        round_num: int,
+        n_trials: int,
+        top_trials: List[Tuple[int, float, Dict[str, float]]],
+        best_round_score: float,
+        round_score: float,
+        accepted_score: Optional[float],
+        status: str,
+        n_before: int,
+        new_keys: List[str],
+        pruned_keys: List[str],
+    ) -> None:
+        state["pruning_history"].append({
+            "round": round_num,
+            "status": status,
+            "n_trials_in_round": n_trials,
+            "top_k_trials": [t[0] for t in top_trials],
+            "best_round_score": float(best_round_score),
+            "round_score": float(round_score),
+            "accepted_score": float(accepted_score) if accepted_score is not None else np.nan,
+            "n_before": n_before,
+            "n_after": len(new_keys),
+            "n_pruned": len(pruned_keys),
+            "pruned_features": [candidate_meta[k]["label"] for k in pruned_keys],
+            "kept_features": [candidate_meta[k]["label"] for k in new_keys],
+        })
+
+    # ── 5. Optuna objective & CV loop ────────────────────────────────────────
+    def objective(trial: optuna.Trial) -> float:
+        params = {name: suggest_fn(trial) for name, suggest_fn in param_space.items()}
+        forecaster_params = {k: v for k, v in params.items() if k in _forecaster_keys}
+        base_model_params = {k: v for k, v in params.items() if k not in _forecaster_keys}
+
+        cur_keys = list(state["active_keys"])
+        cur_exogs, cur_lags, cur_transforms = _active_components(cur_keys)
+        active_exog_set = set(cur_exogs)
+
+        model_template = model.copy()
+        if hasattr(model_template, "model"):
+            model_template.model = _clone_unfitted_estimator(model_template.model)
+
+        if is_wide:
+            _apply_wide_forecaster_params(model_template, forecaster_params)
+            if "lags" not in forecaster_params:
+                has_any_lags = any(len(v) > 0 for v in cur_lags.values())
+                model_template.n_lag = {s: list(cur_lags[s]) for s in series_ids if cur_lags[s]} if has_any_lags else None
+            if "lag_transform" not in forecaster_params:
+                has_any_tf = any(len(v) > 0 for v in cur_transforms.values())
+                # Preserve orig_transform_key_order (with [] for pruned series) so trg{idx}_ names never shift
+                model_template.lag_transform = (
+                    {col: list(cur_transforms.get(col, [])) for col in orig_transform_key_order}
+                    if has_any_tf else None
+                )
+        elif model_name == "ml_multi_forecaster":
+            for k, v in forecaster_params.items():
+                setattr(model_template, k, v)
+            if "lags" not in forecaster_params:
+                has_any_lags = any(len(v) > 0 for v in cur_lags.values())
+                model_template.lags = {s: list(cur_lags[s]) for s in series_ids} if has_any_lags else None
+            if "lag_transform" not in forecaster_params:
+                has_any_tf = any(len(v) > 0 for v in cur_transforms.values())
+                model_template.lag_transform = {s: list(cur_transforms[s]) for s in series_ids} if has_any_tf else None
+        else:
+            for k, v in forecaster_params.items():
+                setattr(model_template, k, v)
+            if "lags" not in forecaster_params:
+                model_template.lags = list(cur_lags) if cur_lags else None
+            if "lag_transform" not in forecaster_params:
+                model_template.lag_transform = list(cur_transforms) if cur_transforms else None
+
+        active_cat_vars: List[str] = []
+        if getattr(model_template, "cat_variables", None) is not None:
+            active_cat_vars = [c for c in model_template.cat_variables if c in active_exog_set]
+            model_template.cat_variables = active_cat_vars if active_cat_vars else None
+        active_cat_set = set(active_cat_vars)
+        active_non_cat_exogs = [c for c in cur_exogs if c not in active_cat_set]
+
+        if hasattr(model_template, "model") and hasattr(model_template.model, "set_params") and base_model_params:
+            if model_template.model.__class__.__name__ == "MultiOutputRegressor":
+                wrapped = {
+                    (k if k.startswith("estimator__") else f"estimator__{k}"): v
+                    for k, v in base_model_params.items()
+                }
+                model_template.model.set_params(**wrapped)
+            else:
+                model_template.model.set_params(**base_model_params)
+
+        df_cols = (series_ids + cur_exogs) if is_wide else ([id_col, target_col] + cur_exogs)
+        df_ = dfc[df_cols]
+
+        frozen_now = state["pruning_frozen"]
+        use_shadow = (pruning_mode == "shadow") and (not frozen_now)
+        extract_imp = not frozen_now
+
+        cv_scores = []
+        fold_imps = []
+
+        for step_idx, fold_info in enumerate(precomputed_folds):
+            train_fold = df_.iloc[fold_info["train_idx"]]
+            test_fold = df_.iloc[fold_info["test_idx"]]
+
+            if use_shadow:
+                fold_seed = None if random_state is None else (random_state + trial.number * 1009 + step_idx)
+                fold_rng = np.random.default_rng(fold_seed)
+                train_fold, test_fold = _attach_shadow_features(train_fold, test_fold, cur_exogs, fold_rng)
+
+            if is_wide:
+                exog_cols_fold = [c for c in test_fold.columns if c not in series_ids]
+                exog_fold = test_fold[exog_cols_fold] if exog_cols_fold else None
+            else:
+                exog_cols_fold = [c for c in test_fold.columns if c not in (id_col, target_col)]
+                exog_fold = test_fold.drop(columns=[target_col]) if exog_cols_fold else None
+
+            fold_model = model_template.copy()
+            fold_model.fit(train_fold)
+            if extract_imp:
+                fold_imps.append(_extract_fold_importances(fold_model, active_cat_vars, active_non_cat_exogs))
+            fc_dict = fold_model.forecast(H=fold_info["H_fold"], exog=exog_fold)
+
+            fold_series_scores = []
+            metric_name = getattr(eval_metric, "__name__", "")
+            for s in eval_series_list:
+                y_true_s = fold_info["y_true_by_s"][s].copy()
+                y_pred_s = np.asarray(fc_dict[s][:len(y_true_s)])
+                y_train_s = fold_info["y_train_by_s"][s]
+
+                if not is_wide and not transform_back and hasattr(fold_model, "transform_meta"):
+                    scaler = fold_model.transform_meta.get(s, {}).get("scaler", None)
+                    if scaler is not None:
+                        y_true_s = scaler.transform(y_true_s.reshape(-1, 1)).flatten()
+                        y_pred_s = scaler.transform(y_pred_s.reshape(-1, 1)).flatten()
+
+                if eval_horizons is not None:
+                    y_true_s = y_true_s[eval_horizons - 1:]
+                    y_pred_s = y_pred_s[eval_horizons - 1:]
+
+                if metric_name in ("MASE", "SMAE", "SRMSE", "RMSSE"):
+                    score_s = eval_metric(y_true_s, y_pred_s, y_train_s)
+                else:
+                    score_s = eval_metric(y_true_s, y_pred_s)
+                fold_series_scores.append(score_s)
+
+            cv_scores.append(float(np.mean(fold_series_scores)))
+            trial.report(float(np.mean(cv_scores)), step_idx)
+            if trial.should_prune():
+                raise optuna.TrialPruned()
+
+        if fold_imps:
+            all_logical = sorted({k for fi in fold_imps for k in fi.keys()})
+            fold_avg_imp = {
+                k: float(np.mean([fi.get(k, 0.0) for fi in fold_imps]))
+                for k in all_logical
+            }
+        else:
+            fold_avg_imp = {}
+
+        if "lags" in forecaster_params:
+            lags_out = forecaster_params["lags"]
+        elif is_cross_series:
+            lags_out = {s: list(cur_lags[s]) for s in series_ids if cur_lags[s]}
+        else:
+            lags_out = list(cur_lags)
+
+        if "lag_transform" in forecaster_params:
+            tf_objs_out = forecaster_params["lag_transform"]
+            tf_names_out = _format_transform_names(tf_objs_out)
+        elif is_cross_series:
+            tf_keys = orig_transform_key_order if orig_transform_key_order else series_ids
+            tf_objs_out = {s: list(cur_transforms[s]) for s in tf_keys if cur_transforms.get(s)}
+            tf_names_out = {s: [_transform_label(t) for t in vals] for s, vals in tf_objs_out.items()}
+        else:
+            tf_objs_out = list(cur_transforms)
+            tf_names_out = [_transform_label(t) for t in cur_transforms]
+
+        trial.set_user_attr("round", state["round"])
+        trial.set_user_attr("frozen_phase", frozen_now)
+        trial.set_user_attr("lags", lags_out)
+        trial.set_user_attr("exogs", [c for c in cur_exogs if c in cand_exog_set])
+        trial.set_user_attr("transforms", tf_names_out)
+        trial.set_user_attr("transform_objects", tf_objs_out)
+        trial.set_user_attr("n_features", len(cur_keys))
+        trial.set_user_attr("fold_avg_imp", fold_avg_imp)
+
+        return float(np.mean(cv_scores))
+
+    # ── 6. Round-end pruning & CV-gated rollback callback ────────────────────
+    def _pruning_callback(study: "optuna.Study", trial: "optuna.trial.FrozenTrial") -> None:
+        if verbose:
+            phase_lbl = "Frozen" if trial.user_attrs.get("frozen_phase", state["pruning_frozen"]) else f"Round {state['round']:2}"
+            if trial.state == optuna.trial.TrialState.PRUNED:
+                pruned_step = list(trial.intermediate_values.keys())[-1] if trial.intermediate_values else "N/A"
+                print(f"Trial {trial.number:3} | {phase_lbl} | Status: PRUNED   | Pruned at step: {pruned_step}")
+            elif trial.state == optuna.trial.TrialState.COMPLETE:
+                print(
+                    f"Trial {trial.number:3} | {phase_lbl} | Status: COMPLETE | "
+                    f"Value: {trial.value:.6f} | Best: {study.best_value:.6f} (Trial {study.best_trial.number})"
+                )
+
+        if trial.state != optuna.trial.TrialState.COMPLETE or state["pruning_frozen"]:
+            return
+
+        state["round_records"].append((trial.number, float(trial.value), trial.user_attrs["fold_avg_imp"]))
+
+        if len(state["round_records"]) < state["round_target"]:
+            return
+
+        cur_keys = list(state["active_keys"])
+        sorted_records = sorted(state["round_records"], key=lambda x: x[1])
+        top_trials = sorted_records[:top_k]
+        best_round_score = float(top_trials[0][1])
+        round_score = best_round_score if round_score_agg == "best" else float(np.mean([t[1] for t in top_trials]))
+
+        if not rollback:
+            if len(cur_keys) <= effective_min_features:
+                state["pruning_frozen"] = True
+                _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, round_score, "converged", len(cur_keys), cur_keys, [])
+                if early_stop:
+                    study.stop()
+            else:
+                new_keys, pruned_keys, round_stats = _compute_prune_decision(cur_keys, top_trials, state["current_drop_ratio"])
+                state["last_round_stats"] = round_stats
+                state["active_keys"] = new_keys
+                _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, round_score, "pruned", len(cur_keys), new_keys, pruned_keys)
+                if verbose:
+                    dropped_lbl = [candidate_meta[k]["label"] for k in pruned_keys]
+                    print(f"[Round {state['round']} Prune] Best score: {best_round_score:.6f} | Kept {len(new_keys)}/{len(cur_keys)} | Dropped ({len(pruned_keys)}): {dropped_lbl[:10]}{'...' if len(dropped_lbl) > 10 else ''}")
+                if len(pruned_keys) == 0 or len(new_keys) <= effective_min_features:
+                    state["pruning_frozen"] = True
+                    if early_stop:
+                        if verbose:
+                            print(f"[Round {state['round']}] Early stopping triggered (converged or reached min_features).")
+                        study.stop()
+        else:
+            if not state["pending_prune"]:
+                state["accepted_keys"] = list(cur_keys)
+                state["accepted_score"] = round_score
+                state["accepted_round"] = state["round"]
+                state["accepted_top_trials"] = list(top_trials)
+                state["accepted_imp_map"] = dict(top_trials[0][2])
+
+                if len(cur_keys) <= effective_min_features:
+                    _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "baseline_converged", len(cur_keys), cur_keys, [])
+                    state["pruning_frozen"] = True
+                    if early_stop:
+                        study.stop()
+                else:
+                    new_keys, pruned_keys, round_stats = _compute_prune_decision(cur_keys, top_trials, state["current_drop_ratio"])
+                    state["last_round_stats"] = round_stats
+                    if len(pruned_keys) == 0:
+                        _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "baseline_converged", len(cur_keys), cur_keys, [])
+                        state["pruning_frozen"] = True
+                        if verbose:
+                            print(f"[Round {state['round']} Baseline] Score: {round_score:.6f} | All {len(cur_keys)} features retained — pruning converged.")
+                        if early_stop:
+                            study.stop()
+                    else:
+                        _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "baseline", len(cur_keys), new_keys, pruned_keys)
+                        state["active_keys"] = new_keys
+                        state["pending_prune"] = True
+                        state["last_pruned_keys"] = pruned_keys
+                        if verbose:
+                            dropped_lbl = [candidate_meta[k]["label"] for k in pruned_keys]
+                            print(f"[Round {state['round']} Prune] Score: {round_score:.6f} | Proposed {len(new_keys)}/{len(cur_keys)} | Dropped ({len(pruned_keys)}): {dropped_lbl[:10]}{'...' if len(dropped_lbl) > 10 else ''}")
+            else:
+                denom = abs(state["accepted_score"]) if state["accepted_score"] != 0.0 else 1.0
+                rel_change = (round_score - state["accepted_score"]) / denom
+                passed_gate = rel_change <= degradation_tol + 1e-12
+
+                if passed_gate:
+                    state["accepted_keys"] = list(cur_keys)
+                    state["accepted_score"] = min(state["accepted_score"], round_score)
+                    state["accepted_round"] = state["round"]
+                    state["accepted_top_trials"] = list(top_trials)
+                    state["accepted_imp_map"] = dict(top_trials[0][2])
+                    state["no_improve_rounds"] = 0
+                    state["current_drop_ratio"] = max_drop_ratio
+
+                    if len(cur_keys) <= effective_min_features:
+                        _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "accepted_converged", len(cur_keys), cur_keys, [])
+                        state["pruning_frozen"] = True
+                        state["pending_prune"] = False
+                        state["last_pruned_keys"] = []
+                        if verbose:
+                            print(f"[Round {state['round']} Accepted] Score: {round_score:.6f} | Reached min_features ({len(cur_keys)}) — freezing.")
+                        if early_stop:
+                            study.stop()
+                    else:
+                        new_keys, pruned_keys, round_stats = _compute_prune_decision(cur_keys, top_trials, state["current_drop_ratio"])
+                        state["last_round_stats"] = round_stats
+                        if len(pruned_keys) == 0:
+                            _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "accepted_converged", len(cur_keys), cur_keys, [])
+                            state["pruning_frozen"] = True
+                            state["pending_prune"] = False
+                            state["last_pruned_keys"] = []
+                            if verbose:
+                                print(f"[Round {state['round']} Accepted] Score: {round_score:.6f} | Kept {len(cur_keys)}/{len(cur_keys)} — pruning converged.")
+                            if early_stop:
+                                study.stop()
+                        else:
+                            _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "accepted", len(cur_keys), new_keys, pruned_keys)
+                            state["active_keys"] = new_keys
+                            state["pending_prune"] = True
+                            state["last_pruned_keys"] = pruned_keys
+                            if verbose:
+                                dropped_lbl = [candidate_meta[k]["label"] for k in pruned_keys]
+                                print(f"[Round {state['round']} Accepted & Pruned] Score: {round_score:.6f} | Proposed {len(new_keys)}/{len(cur_keys)} | Dropped ({len(pruned_keys)}): {dropped_lbl[:10]}{'...' if len(dropped_lbl) > 10 else ''}")
+                else:
+                    state["no_improve_rounds"] += 1
+                    checkpoint_keys = list(state["accepted_keys"])
+                    can_retry = (
+                        state["no_improve_rounds"] < patience
+                        and len(state["last_pruned_keys"]) > 1
+                        and len(checkpoint_keys) > effective_min_features
+                    )
+
+                    retried = False
+                    if can_retry:
+                        max_n_retry = max(1, len(state["last_pruned_keys"]) // 2)
+                        if state["current_drop_ratio"] is not None:
+                            state["current_drop_ratio"] = max(0.05, state["current_drop_ratio"] * 0.5)
+                        retry_new_keys, retry_pruned_keys, retry_stats = _compute_prune_decision(
+                            checkpoint_keys,
+                            state["accepted_top_trials"],
+                            state["current_drop_ratio"],
+                            max_n_drop=max_n_retry,
+                        )
+                        if len(retry_pruned_keys) > 0 and set(retry_new_keys) != set(cur_keys):
+                            state["last_round_stats"] = retry_stats
+                            _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "rolled_back_retry", len(cur_keys), retry_new_keys, retry_pruned_keys)
+                            state["active_keys"] = retry_new_keys
+                            state["pending_prune"] = True
+                            state["last_pruned_keys"] = retry_pruned_keys
+                            retried = True
+                            if verbose:
+                                dropped_lbl = [candidate_meta[k]["label"] for k in retry_pruned_keys]
+                                print(
+                                    f"[Round {state['round']} Rollback & Retry ({state['no_improve_rounds']}/{patience})] "
+                                    f"Score {round_score:.6f} > checkpoint {state['accepted_score']:.6f} | "
+                                    f"Restored {len(checkpoint_keys)} & retrying gentler cut -> {len(retry_new_keys)} | Dropped ({len(retry_pruned_keys)}): {dropped_lbl[:10]}{'...' if len(dropped_lbl) > 10 else ''}"
+                                )
+
+                    if not retried:
+                        state["active_keys"] = checkpoint_keys
+                        state["pruning_frozen"] = True
+                        state["pending_prune"] = False
+                        state["last_pruned_keys"] = []
+                        _record_history(state["round"], len(state["round_records"]), top_trials, best_round_score, round_score, state["accepted_score"], "rolled_back_frozen", len(cur_keys), checkpoint_keys, [])
+                        if verbose:
+                            print(
+                                f"[Round {state['round']} Rollback & Freeze] Score {round_score:.6f} > checkpoint {state['accepted_score']:.6f} | "
+                                f"Restored {len(checkpoint_keys)} features and locked feature set."
+                            )
+                        if early_stop:
+                            if verbose:
+                                print(f"[Round {state['round']}] Early stopping triggered after rollback.")
+                            study.stop()
+
+        state["round"] += 1
+        state["round_records"] = []
+        state["round_target"] = prune_interval
+
+    # ── 7. Run Optuna study & finalize outputs ───────────────────────────────
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    study = optuna.create_study(
+        direction="minimize",
+        pruner=optuna.pruners.MedianPruner(n_startup_trials=startup_trials, n_warmup_steps=warm_up_steps),
+        sampler=optuna.samplers.TPESampler(n_startup_trials=startup_trials, multivariate=multivariate, seed=random_state),
+    )
+    study.optimize(objective, n_trials=eval_num, callbacks=[_pruning_callback])
+
+    complete_trials = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+    if not complete_trials:
+        raise RuntimeError("No Optuna trials completed successfully (all trials were pruned or failed).")
+
+    best_trial = study.best_trial
+    best_results = best_trial.params.copy()
+    best_results.pop("lags", None)
+    best_results.pop("lag_transform", None)
+    other_args = {k: best_results.pop(k) for k in list(best_results.keys()) if k in _forecaster_keys}
+    best_hparams = best_results
+
+    final_keys = list(state["active_keys"])
+    if rollback and state["pending_prune"]:
+        partial_ok = False
+        if state["round_records"] and state["accepted_score"] is not None:
+            partial_scores = sorted(r[1] for r in state["round_records"])
+            partial_top = partial_scores[:top_k]
+            partial_score = float(partial_top[0]) if round_score_agg == "best" else float(np.mean(partial_top))
+            denom = abs(state["accepted_score"]) if state["accepted_score"] != 0.0 else 1.0
+            partial_ok = ((partial_score - state["accepted_score"]) / denom) <= degradation_tol + 1e-12
+        if not partial_ok:
+            final_keys = list(state["accepted_keys"])
+
+    final_exogs_all, final_lags_raw, final_tf_raw = _active_components(final_keys)
+    final_exogs = [c for c in final_exogs_all if c in cand_exog_set]
+
+    if "lags" in param_space:
+        raw_best_lags = best_trial.user_attrs["lags"]
+        final_lags = dict(raw_best_lags) if isinstance(raw_best_lags, dict) else (list(raw_best_lags) if isinstance(raw_best_lags, list) else raw_best_lags)
+    elif is_cross_series:
+        # Omit series whose lags were completely pruned
+        final_lags = {s: list(final_lags_raw[s]) for s in series_ids if final_lags_raw[s]}
+    else:
+        final_lags = list(final_lags_raw)
+
+    if "lag_transform" in param_space:
+        raw_best_tf_objs = best_trial.user_attrs["transform_objects"]
+        raw_best_tf_names = best_trial.user_attrs["transforms"]
+        final_transform_objs = dict(raw_best_tf_objs) if isinstance(raw_best_tf_objs, dict) else (list(raw_best_tf_objs) if isinstance(raw_best_tf_objs, list) else raw_best_tf_objs)
+        final_transforms = dict(raw_best_tf_names) if isinstance(raw_best_tf_names, dict) else (list(raw_best_tf_names) if isinstance(raw_best_tf_names, list) else raw_best_tf_names)
+    elif is_cross_series:
+        # Omit series whose lag transforms were completely pruned
+        tf_keys = orig_transform_key_order if orig_transform_key_order else series_ids
+        final_transform_objs = {s: list(final_tf_raw[s]) for s in tf_keys if final_tf_raw.get(s)}
+        final_transforms = {s: [_transform_label(t) for t in vals] for s, vals in final_transform_objs.items()}
+    else:
+        final_transform_objs = list(final_tf_raw)
+        final_transforms = [_transform_label(t) for t in final_tf_raw]
+
+    best_imp_map = best_trial.user_attrs.get("fold_avg_imp", {})
+    if not best_imp_map and state["accepted_imp_map"]:
+        best_imp_map = state["accepted_imp_map"]
+    last_stats = state["last_round_stats"] or {}
+    final_key_set = set(final_keys)
+
+    imp_rows = []
+    for feat_name, imp_val in best_imp_map.items():
+        if feat_name in shadow_col_set:
+            continue
+        if feat_name in candidate_meta:
+            ftype = candidate_meta[feat_name]["type"]
+            flabel = candidate_meta[feat_name]["label"]
+            fseries = candidate_meta[feat_name]["series"]
+            survived = feat_name in final_key_set
+        elif feat_name in permanent_meta:
+            ftype = "permanent"
+            flabel = permanent_meta[feat_name]["label"]
+            fseries = permanent_meta[feat_name]["series"]
+            survived = True
+        else:
+            ftype = "permanent"
+            flabel = feat_name
+            fseries = None
+            survived = True
+        imp_rows.append({
+            "feature": flabel,
+            "column": feat_name,
+            "series": fseries,
+            "type": ftype,
+            "mean_importance": float(imp_val),
+            "last_round_consensus": last_stats[feat_name]["consensus"] if feat_name in last_stats else np.nan,
+            "survived_final": survived,
+        })
+    if imp_rows:
+        feature_importance_df = (
+            pd.DataFrame(imp_rows)
+            .sort_values("mean_importance", ascending=False)
+            .reset_index(drop=True)
+        )
+    else:
+        feature_importance_df = pd.DataFrame(
+            columns=["feature", "column", "series", "type", "mean_importance", "last_round_consensus", "survived_final"]
+        )
+
+    pruning_history_df = pd.DataFrame(state["pruning_history"])
+
+    trials_data = []
+    for t in study.trials:
+        t_params = t.params or {}
+        t_other = {
+            k: (_format_transform_names(t_params[k]) if k == "lag_transform" else t_params[k])
+            for k in _forecaster_keys if k in t_params
+        }
+        trials_data.append({
+            "trial_number": t.number,
+            "round": t.user_attrs.get("round", np.nan),
+            "frozen_phase": t.user_attrs.get("frozen_phase", False),
+            "score": t.value,
+            "state": t.state.name,
+            "n_features": t.user_attrs.get("n_features", np.nan),
+            "lags": t.user_attrs.get("lags", None),
+            "exogs": t.user_attrs.get("exogs", None),
+            "transforms": t.user_attrs.get("transforms", None),
+            "model_params": {k: v for k, v in t_params.items() if k not in _forecaster_keys},
+            "other_params": t_other,
+        })
+    trials_df = pd.DataFrame(trials_data).sort_values("score", na_position="last").reset_index(drop=True)
+
+    model.trials_df = trials_df
+    model.pruning_history_ = pruning_history_df
+
+    best_lags_out = best_trial.user_attrs["lags"]
+    best_tf_out = best_trial.user_attrs["transforms"]
+    best_tf_objs_out = best_trial.user_attrs["transform_objects"]
+
+    def _copy_if_container(val):
+        if isinstance(val, dict):
+            return dict(val)
+        if isinstance(val, list):
+            return list(val)
+        return val
+
+    return {
+        "best_score": float(best_trial.value),
+        "best_trial": int(best_trial.number),
+        "best_round": int(best_trial.user_attrs["round"]),
+        "best_lags": _copy_if_container(best_lags_out),
+        "best_exogs": list(best_trial.user_attrs["exogs"]),
+        "best_transforms": _copy_if_container(best_tf_out),
+        "best_transform_objects": _copy_if_container(best_tf_objs_out),
         "best_hparams": best_hparams,
         "other_args": other_args,
         "final_lags": final_lags,
