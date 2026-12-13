@@ -1455,7 +1455,7 @@ def optuna_feature_selection(
     shadow_col_set = set(shadow_cols)
 
     # ── 3. Estimator, shadow-feature & importance helpers ────────────────────
-    _forecaster_keys = {"box_cox", "box_cox_biasadj"}
+    _forecaster_keys = {"lags", "lag_transform", "box_cox", "box_cox_biasadj"}
 
     def _clone_unfitted_estimator(est):
         try:
@@ -1473,6 +1473,16 @@ def optuna_feature_selection(
         return {k: v for k, v in params.items() if k not in _forecaster_keys}
 
     def _apply_wrapper_params(target_model, params: dict) -> None:
+        if "lags" in params:
+            v = params["lags"]
+            if isinstance(v, int):
+                target_model.n_lag = list(range(1, v + 1))
+            elif isinstance(v, list):
+                target_model.n_lag = list(v)
+            else:
+                target_model.n_lag = v
+        if "lag_transform" in params:
+            target_model.lag_transform = params["lag_transform"]
         if "box_cox" in params:
             if isinstance(params["box_cox"], bool):
                 target_model.box_cox = params["box_cox"]
@@ -1518,21 +1528,27 @@ def optuna_feature_selection(
         cols: List[str],
         active_cat_vars: List[str],
         use_cat_map: bool,
+        exact_non_cat_cols: set,
     ) -> Tuple[List[str], Dict[str, List[int]]]:
         """
         Map encoded design-matrix columns (e.g. OneHotEncoder dummies) back to their
         logical feature names so categorical variables are scored and pruned as a unit.
+        Skips prefix matching for known exact non-categorical columns (e.g. numeric
+        'day_of_week' when a categorical column 'day' is one-hot encoded).
         """
         sorted_cats = sorted(active_cat_vars, key=len, reverse=True) if active_cat_vars else []
         logical_names: List[str] = []
         groups: Dict[str, List[int]] = {}
         for idx, col_name in enumerate(cols):
-            logical_name = col_name
-            if use_cat_map and col_name not in sorted_cats:
-                for cat_col in sorted_cats:
-                    if col_name.startswith(f"{cat_col}_"):
-                        logical_name = cat_col
-                        break
+            if col_name in exact_non_cat_cols:
+                logical_name = col_name
+            else:
+                logical_name = col_name
+                if use_cat_map and col_name not in sorted_cats:
+                    for cat_col in sorted_cats:
+                        if col_name.startswith(f"{cat_col}_"):
+                            logical_name = cat_col
+                            break
             logical_names.append(logical_name)
             groups.setdefault(logical_name, []).append(idx)
         return logical_names, groups
@@ -1561,10 +1577,16 @@ def optuna_feature_selection(
             acc = 0.0
             for _ in range(n_perm_repeats):
                 perm = perm_rng.permutation(n_rows)
-                X_work[group_cols] = orig_block.iloc[perm].values
+                for c in group_cols:
+                    col_vals = orig_block[c].iloc[perm].to_numpy()
+                    if isinstance(orig_block[c].dtype, pd.CategoricalDtype):
+                        X_work[c] = pd.Categorical(col_vals, dtype=orig_block[c].dtype)
+                    else:
+                        X_work[c] = col_vals
                 pred_p = np.asarray(est.predict(X_work), dtype=float).ravel()
                 acc += float(np.mean((y_arr - pred_p) ** 2)) - base_mse
-            X_work[group_cols] = orig_block
+            for c in group_cols:
+                X_work[c] = orig_block[c]
             raw_scores[logical_name] = max(0.0, acc / n_perm_repeats)
 
         total = sum(raw_scores.values())
@@ -1659,12 +1681,20 @@ def optuna_feature_selection(
                 return imp / total if total > 0.0 else np.zeros_like(imp)
         return None
 
-    def _extract_fold_importances(fitted_model, active_cat_vars: List[str]) -> Dict[str, float]:
+    known_non_cat_base = (
+        {k for k, m in candidate_meta.items() if m["type"] != "exog"}
+        | {f"{target_col}_lag_{l}" for l in permanent_lags}
+        | {_transform_col_name(t) for t in permanent_transforms}
+        | shadow_col_set
+    )
+
+    def _extract_fold_importances(fitted_model, active_cat_vars: List[str], active_non_cat_exogs: List[str]) -> Dict[str, float]:
         """Extract normalized logical-feature importances for one CV fold."""
         X_df = fitted_model.X
         cols = list(X_df.columns)
         use_cat_map = fitted_model.cat_encoder is not None and len(active_cat_vars) > 0
-        logical_names, col_groups = _map_cols_to_logical(cols, active_cat_vars, use_cat_map)
+        exact_non_cat_cols = known_non_cat_base | set(active_non_cat_exogs)
+        logical_names, col_groups = _map_cols_to_logical(cols, active_cat_vars, use_cat_map, exact_non_cat_cols)
 
         def _score_one(est, X_sub: pd.DataFrame, y_sub: np.ndarray) -> Dict[str, float]:
             if importance_method == "oof_permutation":
@@ -1868,25 +1898,29 @@ def optuna_feature_selection(
         cur_exogs, cur_lags, cur_transforms = _active_components(cur_keys)
         active_exog_set = set(cur_exogs)
 
-        model_ = model.copy()
-        if hasattr(model_, "model"):
-            model_.model = _clone_unfitted_estimator(model_.model)
+        model_template = model.copy()
+        if hasattr(model_template, "model"):
+            model_template.model = _clone_unfitted_estimator(model_template.model)
 
-        model_.n_lag = cur_lags if cur_lags else None
-        model_.lag_transform = cur_transforms if cur_transforms else None
+        if "lags" not in params:
+            model_template.n_lag = cur_lags if cur_lags else None
+        if "lag_transform" not in params:
+            model_template.lag_transform = cur_transforms if cur_transforms else None
 
         active_cat_vars: List[str] = []
-        if model_.cat_variables is not None:
-            active_cat_vars = [c for c in model_.cat_variables if c in active_exog_set]
-            model_.cat_variables = active_cat_vars if active_cat_vars else None
+        if model_template.cat_variables is not None:
+            active_cat_vars = [c for c in model_template.cat_variables if c in active_exog_set]
+            model_template.cat_variables = active_cat_vars if active_cat_vars else None
+        active_cat_set = set(active_cat_vars)
+        active_non_cat_exogs = [c for c in cur_exogs if c not in active_cat_set]
 
-        if is_direct and model_.future_exog is not None:
-            active_future = [c for c in model_.future_exog if c in active_exog_set]
-            model_.future_exog = active_future if active_future else None
+        if is_direct and model_template.future_exog is not None:
+            active_future = [c for c in model_template.future_exog if c in active_exog_set]
+            model_template.future_exog = active_future if active_future else None
 
-        _apply_wrapper_params(model_, params)
-        if fit_params and hasattr(model_, "model") and hasattr(model_.model, "set_params"):
-            model_.model.set_params(**fit_params)
+        _apply_wrapper_params(model_template, params)
+        if fit_params and hasattr(model_template, "model") and hasattr(model_template.model, "set_params"):
+            model_template.model.set_params(**fit_params)
 
         df_cols = [target_col] + cur_exogs
         df_ = df[df_cols]
@@ -1898,6 +1932,7 @@ def optuna_feature_selection(
 
         cv_scores = []
         fold_imps = []
+        metric_name = getattr(eval_metric, "__name__", "")
 
         for step_idx, (train_idx, test_idx) in enumerate(tscv.split(df_)):
             train = df_.iloc[train_idx]
@@ -1911,20 +1946,22 @@ def optuna_feature_selection(
             y_true = test[target_col].values
             if is_direct:
                 y_true = y_true[eval_indices]
-                exog_t = test.drop(columns=[target_col]) if (model_.future_exog is not None and test.shape[1] > 1) else None
+                exog_t = test.drop(columns=[target_col]) if (model_template.future_exog is not None and test.shape[1] > 1) else None
             else:
                 exog_t = test.drop(columns=[target_col]) if test.shape[1] > 1 else None
 
-            model_.fit(train)
+            # Clone unfitted template per fold to prevent box_cox lambda / CatBoost state leakage across folds
+            fold_model = model_template.copy()
+            fold_model.fit(train)
             if extract_imp:
-                fold_imps.append(_extract_fold_importances(model_, active_cat_vars))
-            y_pred = model_.forecast(H=len(test), exog=exog_t)
+                fold_imps.append(_extract_fold_importances(fold_model, active_cat_vars, active_non_cat_exogs))
+            y_pred = fold_model.forecast(H=len(test), exog=exog_t)
 
             if eval_horizons is not None:
                 y_true = y_true[eval_horizons - 1:]
                 y_pred = y_pred[eval_horizons - 1:]
 
-            if eval_metric.__name__ in ("MASE", "SMAE", "SRMSE", "RMSSE"):
+            if metric_name in ("MASE", "SMAE", "SRMSE", "RMSSE"):
                 score = eval_metric(y_true, y_pred, train[target_col])
             else:
                 score = eval_metric(y_true, y_pred)
@@ -1943,13 +1980,26 @@ def optuna_feature_selection(
         else:
             fold_avg_imp = {}
 
+        lags_out = params["lags"] if "lags" in params else cur_lags
+        if "lag_transform" in params:
+            tf_objs_out = params["lag_transform"]
+            if isinstance(tf_objs_out, list):
+                tf_names_out = [t.get_name() if hasattr(t, "get_name") else _transform_col_name(t) for t in tf_objs_out]
+            elif hasattr(tf_objs_out, "get_name"):
+                tf_names_out = tf_objs_out.get_name()
+            else:
+                tf_names_out = tf_objs_out
+        else:
+            tf_objs_out = list(cur_transforms)
+            tf_names_out = [t.get_name() if hasattr(t, "get_name") else _transform_col_name(t) for t in cur_transforms]
+
         trial.set_user_attr("round", state["round"])
         trial.set_user_attr("frozen_phase", frozen_now)
-        trial.set_user_attr("lags", cur_lags)
+        trial.set_user_attr("lags", lags_out)
         trial.set_user_attr("exogs", [c for c in cur_exogs if c in cand_exog_set])
-        trial.set_user_attr("all_exogs", cur_exogs)
-        trial.set_user_attr("transforms", [t.get_name() if hasattr(t, "get_name") else _transform_col_name(t) for t in cur_transforms])
-        trial.set_user_attr("transform_objects", list(cur_transforms))
+        trial.set_user_attr("all_exogs", list(cur_exogs))
+        trial.set_user_attr("transforms", tf_names_out)
+        trial.set_user_attr("transform_objects", tf_objs_out)
         trial.set_user_attr("n_features", len(cur_keys))
         trial.set_user_attr("fold_avg_imp", fold_avg_imp)
 
@@ -2152,6 +2202,8 @@ def optuna_feature_selection(
 
     best_trial = study.best_trial
     best_results = best_trial.params.copy()
+    best_results.pop("lags", None)
+    best_results.pop("lag_transform", None)
     other_args = {k: best_results.pop(k) for k in list(best_results.keys()) if k in _forecaster_keys}
     best_hparams = best_results
 
@@ -2171,10 +2223,19 @@ def optuna_feature_selection(
 
     final_exogs_all, final_lags, final_transform_objs = _active_components(final_keys)
     final_exogs = [c for c in final_exogs_all if c in cand_exog_set]
-    final_transforms = [
-        t.get_name() if hasattr(t, "get_name") else _transform_col_name(t)
-        for t in final_transform_objs
-    ]
+    if "lags" in param_space:
+        raw_bl = best_trial.user_attrs["lags"]
+        final_lags = list(raw_bl) if isinstance(raw_bl, list) else raw_bl
+    if "lag_transform" in param_space:
+        raw_bto = best_trial.user_attrs["transform_objects"]
+        raw_btn = best_trial.user_attrs["transforms"]
+        final_transform_objs = list(raw_bto) if isinstance(raw_bto, list) else raw_bto
+        final_transforms = list(raw_btn) if isinstance(raw_btn, list) else raw_btn
+    else:
+        final_transforms = [
+            t.get_name() if hasattr(t, "get_name") else _transform_col_name(t)
+            for t in final_transform_objs
+        ]
 
     # Fall back to the accepted round's importance map if best_trial came from the
     # frozen hyperparameter fine-tuning phase (where importance extraction was skipped).
@@ -2238,18 +2299,23 @@ def optuna_feature_selection(
     model.trials_df = trials_df
     model.pruning_history_ = pruning_history_df
 
+    def _copy_if_list(val):
+        return list(val) if isinstance(val, list) else val
+
     return {
         "best_score": float(best_trial.value),
         "best_trial": int(best_trial.number),
         "best_round": int(best_trial.user_attrs["round"]),
-        "best_lags": list(best_trial.user_attrs["lags"]),
+        "best_lags": _copy_if_list(best_trial.user_attrs["lags"]),
         "best_exogs": list(best_trial.user_attrs["exogs"]),
-        "best_transforms": list(best_trial.user_attrs["transforms"]),
-        "best_transform_objects": list(best_trial.user_attrs["transform_objects"]),
+        "best_all_exogs": list(best_trial.user_attrs["all_exogs"]),
+        "best_transforms": _copy_if_list(best_trial.user_attrs["transforms"]),
+        "best_transform_objects": _copy_if_list(best_trial.user_attrs["transform_objects"]),
         "best_hparams": best_hparams,
         "other_args": other_args,
         "final_lags": final_lags,
         "final_exogs": final_exogs,
+        "final_all_exogs": list(final_exogs_all),
         "final_transforms": final_transforms,
         "final_transform_objects": final_transform_objs,
         "feature_importance_df": feature_importance_df,
@@ -2884,6 +2950,10 @@ def optuna_feature_selection_multi(
     ) -> Tuple[pd.DataFrame, pd.DataFrame]:
         """
         Append synthetic shadow noise columns to train and test folds without test leakage.
+        For `ml_multi_forecaster` when pruning cross-series lags (`select_lags=True`),
+        generates timestamp-level tiled shadow columns (one permuted value per unique
+        timestamp, repeated across all series) so shadow probes match the exact cardinality
+        of cross-series lags instead of gaining a split-count advantage in trees.
         """
         tr_out = train_df.copy()
         te_out = test_df.copy()
@@ -2891,6 +2961,31 @@ def optuna_feature_selection_multi(
         if not numeric_sources:
             fallback_cols = series_ids if is_wide else [target_col]
             numeric_sources = [c for c in fallback_cols if pd.api.types.is_numeric_dtype(train_df[c])]
+
+        # Timestamp-tiled shadows for ml_multi_forecaster cross-series lags
+        if model_name == "ml_multi_forecaster" and select_lags:
+            tr_times = tr_out.index.unique()
+            te_times = te_out.index.unique()
+            tr_tpos = tr_times.get_indexer(tr_out.index)
+            te_tpos = te_times.get_indexer(te_out.index)
+            n_tr_t, n_te_t = len(tr_times), len(te_times)
+            for j, sc in enumerate(shadow_cols):
+                src_s = series_ids[j % len(series_ids)]
+                sub_vals = train_df.loc[train_df[id_col] == src_s, target_col].to_numpy(dtype=float)
+                finite_vals = sub_vals[np.isfinite(sub_vals)]
+                if len(finite_vals) > 0 and float(np.std(finite_vals)) > 0.0:
+                    tr_time_vals = (
+                        rng.permutation(sub_vals)
+                        if len(sub_vals) == n_tr_t
+                        else rng.choice(finite_vals, size=n_tr_t, replace=True)
+                    )
+                    te_time_vals = rng.choice(finite_vals, size=n_te_t, replace=True)
+                    tr_out[sc] = tr_time_vals[tr_tpos]
+                    te_out[sc] = te_time_vals[te_tpos]
+                    continue
+                tr_out[sc] = rng.standard_normal(n_tr_t)[tr_tpos]
+                te_out[sc] = rng.standard_normal(n_te_t)[te_tpos]
+            return tr_out, te_out
 
         n_tr, n_te = len(tr_out), len(te_out)
         for j, sc in enumerate(shadow_cols):
@@ -3552,6 +3647,7 @@ def optuna_feature_selection_multi(
         trial.set_user_attr("frozen_phase", frozen_now)
         trial.set_user_attr("lags", lags_out)
         trial.set_user_attr("exogs", [c for c in cur_exogs if c in cand_exog_set])
+        trial.set_user_attr("all_exogs", list(cur_exogs))
         trial.set_user_attr("transforms", tf_names_out)
         trial.set_user_attr("transform_objects", tf_objs_out)
         trial.set_user_attr("n_features", len(cur_keys))
@@ -3882,12 +3978,14 @@ def optuna_feature_selection_multi(
         "best_round": int(best_trial.user_attrs["round"]),
         "best_lags": _copy_if_container(best_lags_out),
         "best_exogs": list(best_trial.user_attrs["exogs"]),
+        "best_all_exogs": list(best_trial.user_attrs["all_exogs"]),
         "best_transforms": _copy_if_container(best_tf_out),
         "best_transform_objects": _copy_if_container(best_tf_objs_out),
         "best_hparams": best_hparams,
         "other_args": other_args,
         "final_lags": final_lags,
         "final_exogs": final_exogs,
+        "final_all_exogs": list(final_exogs_all),
         "final_transforms": final_transforms,
         "final_transform_objects": final_transform_objs,
         "feature_importance_df": feature_importance_df,

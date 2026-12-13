@@ -14,7 +14,7 @@ from peshbeen.transformations import (
 )
 from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff
 from sklearn.compose import ColumnTransformer
-from sklearn.preprocessing import TargetEncoder
+from sklearn.preprocessing import OrdinalEncoder, TargetEncoder
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -112,6 +112,14 @@ class ml_multi_forecaster:
         # if 'series_encoding' in kwargs:
         #     id_col_encoder = kwargs.pop('series_encoding')
 
+        if isinstance(id_col_encoder, str):
+            if id_col_encoder == "ordinal":
+                id_col_encoder = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
+            else:
+                raise ValueError(
+                    f"Unsupported string value for id_col_encoder: '{id_col_encoder}'. "
+                    "Use 'ordinal', None, or a scikit-learn encoder instance."
+                )
         self.id_col_encoder = id_col_encoder
 
         # If id_col_encoder is None, model must have native categorical feature support
@@ -307,6 +315,14 @@ class ml_multi_forecaster:
         """
         dfc = df.copy()
 
+        # Reset fit-time encoding state on training calls so re-fitting never leaks stale categories
+        if self.target_col in dfc.columns:
+            self.cat_type = None
+            self.cat_dtypes = {}
+            self.id_preprocess = None
+            self.preprocess = None
+            self.encoded_id_cols = []
+
         # Step 1: Preprocess Series ID if present (encode via id_col_encoder or register native Categorical)
         if self.id_col in dfc.columns:
             dfc = self.create_encoded_features(dfc, is_id_col=True)
@@ -338,6 +354,7 @@ class ml_multi_forecaster:
         for s in series_ids:
             meta = self.transform_meta[s]
             meta['orig_series'] = wide_orig[s].copy()
+            meta['has_neg'] = bool(np.any(wide_orig[s].dropna() < 0))
             s_data = wide_trans[s].copy()
 
             # Step A: Box-Cox Transformation
@@ -352,6 +369,7 @@ class ml_multi_forecaster:
                 meta['lmda'] = final_lmda
                 meta['biasadj'] = self._get_per_series_param(self.box_cox_biasadj, s, False)
                 s_data = pd.Series(trans_s, index=s_data.index)
+                meta['after_boxcox'] = s_data.copy()
             else:
                 meta['box_cox'] = False
 
@@ -405,7 +423,8 @@ class ml_multi_forecaster:
 
             # Step E: Target Scaling (e.g. StandardScaler, RobustScaler)
             if isinstance(self.target_scaler, dict):
-                scaler_inst = self.target_scaler.get(s, None)
+                raw_scaler = self.target_scaler.get(s, None)
+                scaler_inst = copy.deepcopy(raw_scaler) if raw_scaler is not None else None
             else:
                 scaler_inst = copy.deepcopy(self.target_scaler) if self.target_scaler is not None else None
 
@@ -421,13 +440,21 @@ class ml_multi_forecaster:
             wide_trans[s] = s_data
 
         self.wide_trans = wide_trans.copy()
-    
-        ## first get lag names per series in a list, second get and numpy array of all laggeed values with correct shift and order to be consistet with order of series_ids and lags,
+        self.n_series = len(series_ids)
+
+        # Ensure dfc is strictly ordered by series ID and chronological index
+        dfc = dfc.sort_index().sort_values(by=[self.id_col], kind='stable')
+
+        # Map transformed targets (Box-Cox, trend, differencing, scaling) back into dfc[target_col]
+        # using vectorized positional indexing (works on both balanced and unbalanced panels).
+        time_pos = wide_trans.index.get_indexer(dfc.index)
+        col_pos = pd.Index(wide_trans.columns.astype(object)).get_indexer(dfc[self.id_col].astype(object))
+        dfc[self.target_col] = wide_trans.to_numpy(dtype=np.float64)[time_pos, col_pos]
+
+        # Build cross-series lag and lag_transform arrays safely (handles lags=None / empty lag dicts)
         self.lag_names = [f"{s}_lag_{lag}" for s in series_ids for lag in normalized_lags[s]]
-        lagged_values = np.column_stack([
-            wide_trans[s].shift(lag).to_numpy() for s in series_ids for lag in normalized_lags[s]
-        ]) # shape (N_time, N_series * N_lags)
-        # do the same for lag_transform features and store in self.lag_transform_names and self.lag_transform_values
+        lag_arrays = [wide_trans[s].shift(lag).to_numpy() for s in series_ids for lag in normalized_lags[s]]
+
         lag_transform_names = []
         lag_transform_values = []
         if self.lag_transform is not None:
@@ -445,16 +472,15 @@ class ml_multi_forecaster:
                             col_name += f"_q{func.quantile}"
                         lag_transform_names.append(col_name)
                         lag_transform_values.append(func(wide_trans[s]).to_numpy())
-        ## append lag_transform features to lag_names and lag_transform_values to lagged values to create a combined feature matrix
-        self.lag_names.extend(lag_transform_names) if lag_transform_names else self.lag_names
-        lagged_values = np.column_stack([lagged_values] + lag_transform_values) if lag_transform_values else lagged_values
+        if lag_transform_names:
+            self.lag_names.extend(lag_transform_names)
 
-        # self.feat_df = pd.DataFrame(self.lagged_values, columns=self.lag_names, index=wide_trans.index)
-        self.n_series = len(series_ids)
-    
-        # Ensure dfc is strictly ordered by series ID and chronological index
-        dfc = dfc.sort_index().sort_values(by=[self.id_col], kind='stable')
-        feat_df_tiled = pd.DataFrame(np.tile(lagged_values, (self.n_series, 1)), index=dfc.index, columns=self.lag_names)
+        all_lag_arrays = lag_arrays + lag_transform_values
+        if all_lag_arrays:
+            lagged_values = np.column_stack(all_lag_arrays)
+            feat_df_tiled = pd.DataFrame(lagged_values[time_pos], index=dfc.index, columns=self.lag_names)
+        else:
+            feat_df_tiled = pd.DataFrame(index=dfc.index)
         
         # Concat using reset_index to guarantee exact 1-to-1 row alignment, then restore original index
         orig_index = dfc.index
@@ -544,7 +570,7 @@ class ml_multi_forecaster:
         y_lists: Dict[str, list] = {col: self.wide_trans[col].tolist() for col in self.series_ids}
         raw_forecasts = {s: np.zeros(H, dtype=np.float64) for s in self.series_ids}
 
-        idx_list = prep_exog.index.unique().tolist() if exog is not None else list(range(H))  
+        idx_list = prep_exog.index.unique().sort_values().tolist() if exog is not None else list(range(H))
 
         series_ids = self.series_ids
         N = len(series_ids)
@@ -570,25 +596,20 @@ class ml_multi_forecaster:
                 elif self.cat_type is not None:
                     x_var[self.id_col] = pd.Categorical(x_var[self.id_col], dtype=self.cat_type)
             
-            ## lagged features for step t (precomputed during fit/data_prep, invariant across horizons)
-            self.x_var = x_var.copy() # save for debugging/inspection
-            self.lagged_forecasts = np.concatenate([
-                [y_lists[s][-lg] for lg in lgs] for s, lgs in self.normalized_lags.items()
-            ]) if self.lags is not None else np.array([])  # shape (sum(len(normalized_lags[s]) for s in series_ids),)
-
-            ## lag_transform features for step t (precomputed during fit/data_prep, invariant across horizons)
-            ## lag_transform features for step t
+            # Build lagged and lag_transform features for step t (using is_forecast=True for transforms)
+            lag_vals = [y_lists[s][-lg] for s in series_ids for lg in self.normalized_lags[s]]
             if self.lag_transform is not None:
-                lag_transform_features = []
                 for s in series_ids:
                     s_lag_tf = self._get_per_series_param(self.lag_transform, s, None)
                     if s_lag_tf is not None:
-                        # Convert list to numpy array once per series instead of creating pd.Series
                         s_arr = np.asarray(y_lists[s])
                         for func in s_lag_tf:
-                            lag_res = func(s_arr)
-                            lag_transform_features.append(np.array(lag_res)[-1])
-                self.lagged_forecasts = np.concatenate([self.lagged_forecasts, lag_transform_features])
+                            try:
+                                lag_res = func(s_arr, is_forecast=True)
+                            except TypeError:
+                                lag_res = func(s_arr)
+                            lag_vals.append(np.asarray(lag_res)[-1])
+            self.lagged_forecasts = np.asarray(lag_vals, dtype=np.float64)
 
             
             x_var_features = x_var.drop(columns=[self.id_col]) if (self.id_col_encoder is not None and self.id_col in x_var.columns) else x_var
@@ -645,7 +666,8 @@ class ml_multi_forecaster:
                 )
 
             pred_series = np.nan_to_num(pred_series, nan=0.0, posinf=0.0, neginf=0.0)
-            pred_series = np.clip(pred_series, a_min=0.0, a_max=None)
+            if not meta.get('has_neg', False):
+                pred_series = np.clip(pred_series, a_min=0.0, a_max=None)
             forecasts[s] = pred_series
 
         return forecasts
@@ -685,44 +707,34 @@ class ml_multi_forecaster:
                 sub_preds = s_df['pred'].values.copy()
                 sub_y = s_df['actual'].values.copy()
 
+                # Invert target scaling to get exact 1-step residuals in pre-scaled (post-Box-Cox) space.
+                # Because seasonal_diff, difference (any order), and trend removal are linear with +1 on y_t,
+                # the in-sample level fitted value in post-Box-Cox space is exact: y_level_t - resid_t.
                 if meta.get('scaler') is not None:
                     sub_preds = meta['scaler'].inverse_transform(sub_preds.reshape(-1, 1)).ravel()
                     sub_y = meta['scaler'].inverse_transform(sub_y.reshape(-1, 1)).ravel()
 
-                if meta.get('seasonal_diff') is not None:
-                    sub_preds = invert_seasonal_diff(meta['orig_before_sdiff'], sub_preds, meta['seasonal_diff'])
-                    sub_y = invert_seasonal_diff(meta['orig_before_sdiff'], sub_y, meta['seasonal_diff'])
-
-                if meta.get('difference') is not None:
-                    sub_preds = undiff_ts(meta['orig_before_diff'], sub_preds, n=meta['difference'])
-                    sub_y = undiff_ts(meta['orig_before_diff'], sub_y, n=meta['difference'])
-
-                if meta.get('trend_type') is not None:
-                    if meta.get('trend_vals') is not None:
-                        t_vals = meta['trend_vals']
-                        if len(t_vals) >= len(sub_preds):
-                            t_slice = t_vals[-len(sub_preds):]
-                            sub_preds = sub_preds + t_slice
-                            sub_y = sub_y + t_slice
+                resid_pre_bc = sub_y - sub_preds
+                orig_vals = meta['orig_series'].loc[s_df.index].to_numpy(dtype=np.float64)
 
                 if meta.get('box_cox', False):
+                    bc_actual = meta['after_boxcox'].loc[s_df.index].to_numpy(dtype=np.float64)
+                    bc_fitted = bc_actual - resid_pre_bc
                     lmda = meta['lmda']
                     if lmda is not None and lmda != 0:
                         min_val = -1.0 / lmda + 1e-6 if lmda > 0 else -1e6
-                        sub_preds = np.maximum(sub_preds, min_val)
-                        sub_y = np.maximum(sub_y, min_val)
+                        bc_fitted = np.maximum(bc_fitted, min_val)
                     sub_preds = back_box_cox_transform(
-                        y_pred=sub_preds, lmda=meta['lmda'],
+                        y_pred=bc_fitted, lmda=meta['lmda'],
                         shift=meta['is_zero'], box_cox_biasadj=meta.get('biasadj', False)
                     )
-                    sub_y = back_box_cox_transform(
-                        y_pred=sub_y, lmda=meta['lmda'],
-                        shift=meta['is_zero'], box_cox_biasadj=meta.get('biasadj', False)
-                    )
+                else:
+                    sub_preds = orig_vals - resid_pre_bc
 
                 sub_preds = np.nan_to_num(sub_preds, nan=0.0, posinf=0.0, neginf=0.0)
-                sub_preds = np.clip(sub_preds, a_min=0.0, a_max=None)
-                sub_resid = sub_y - sub_preds
+                if not meta.get('has_neg', False):
+                    sub_preds = np.clip(sub_preds, a_min=0.0, a_max=None)
+                sub_resid = orig_vals - sub_preds
 
                 fitted_dict[s] = sub_preds
                 resid_dict[s] = sub_resid
@@ -761,7 +773,7 @@ class ml_multi_forecaster:
         pd.DataFrame
             DataFrame containing detailed cross-validation results with columns: fold, series_id, cutoff_date,
         """
-        dfc = df.copy()
+        dfc = df.copy().sort_index(kind="stable")
         series_ids = sorted(dfc[self.id_col].unique().tolist())
         
         if ref_series_id is None:

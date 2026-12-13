@@ -108,6 +108,14 @@ class panel_forecaster:
         self.id_col = id_col
         self.target_col = target_col
 
+        if isinstance(id_col_encoder, str):
+            if id_col_encoder == "ordinal":
+                id_col_encoder = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
+            else:
+                raise ValueError(
+                    f"Unsupported string value for id_col_encoder: '{id_col_encoder}'. "
+                    "Use 'ordinal', None, or a scikit-learn encoder instance."
+                )
         self.id_col_encoder = id_col_encoder
 
         # If id_col_encoder is None, model must have native categorical feature support
@@ -354,6 +362,14 @@ class panel_forecaster:
         """
         dfc = df.copy()
 
+        # Reset fit-time encoding state on training calls so re-fitting never leaks stale categories
+        if self.target_col in dfc.columns:
+            self.cat_type = None
+            self.cat_dtypes = {}
+            self.id_preprocess = None
+            self.preprocess = None
+            self.encoded_id_cols = []
+
         # Step 1: Preprocess Series ID if present (encode via id_col_encoder or register native Categorical)
         if self.id_col in dfc.columns:
             dfc = self.create_encoded_features(dfc, is_id_col=True)
@@ -384,6 +400,7 @@ class panel_forecaster:
         for s in series_ids:
             meta = self.transform_meta[s]
             meta['orig_series'] = wide_orig[s].copy()
+            meta['has_neg'] = bool(np.any(wide_orig[s].dropna() < 0))
             s_data = wide_trans[s].copy()
 
             # Step A: Box-Cox Transformation
@@ -398,6 +415,7 @@ class panel_forecaster:
                 meta['lmda'] = final_lmda
                 meta['biasadj'] = self._get_per_series_param(self.box_cox_biasadj, s, False)
                 s_data = pd.Series(trans_s, index=s_data.index)
+                meta['after_boxcox'] = s_data.copy()
             else:
                 meta['box_cox'] = False
 
@@ -451,7 +469,8 @@ class panel_forecaster:
 
             # Step E: Target Scaling (e.g. StandardScaler, RobustScaler)
             if isinstance(self.target_scaler, dict):
-                scaler_inst = self.target_scaler.get(s, None)
+                raw_scaler = self.target_scaler.get(s, None)
+                scaler_inst = copy.deepcopy(raw_scaler) if raw_scaler is not None else None
             else:
                 scaler_inst = copy.deepcopy(self.target_scaler) if self.target_scaler is not None else None
 
@@ -490,19 +509,27 @@ class panel_forecaster:
         # Ensure dfc is strictly ordered by series ID and chronological index
         dfc = dfc.sort_index().sort_values(by=[self.id_col], kind='stable')
 
-        # Build per-series lag & lag_transform blocks and stack vertically (below each other)
+        # Map transformed targets (Box-Cox, trend, differencing, scaling) back into dfc[target_col]
+        # using vectorized positional indexing (works on both balanced and unbalanced panels).
+        time_pos = wide_trans.index.get_indexer(dfc.index)
+        col_pos = pd.Index(wide_trans.columns.astype(object)).get_indexer(dfc[self.id_col].astype(object))
+        dfc[self.target_col] = wide_trans.to_numpy(dtype=np.float64)[time_pos, col_pos]
+
+        # Build per-series lag & lag_transform blocks aligned to each series' actual timestamps
         if len(self.lag_names) > 0:
+            id_vals = dfc[self.id_col].astype(object).to_numpy()
             per_series_blocks = []
             for s in series_ids:
+                s_pos = time_pos[id_vals == s]
                 s_cols = []
                 if len(normalized_lags) > 0:
                     for lag in normalized_lags:
-                        s_cols.append(wide_trans[s].shift(lag).to_numpy())
+                        s_cols.append(wide_trans[s].shift(lag).to_numpy()[s_pos])
                 if self.lag_transform is not None:
                     for func in self.lag_transform:
-                        s_cols.append(func(wide_trans[s]).to_numpy())
+                        s_cols.append(func(wide_trans[s]).to_numpy()[s_pos])
                 per_series_blocks.append(np.column_stack(s_cols))
-            lagged_values = np.vstack(per_series_blocks) # shape (N_series * N_time, N_lags + N_lag_transforms)
+            lagged_values = np.vstack(per_series_blocks)
             feat_df_stacked = pd.DataFrame(lagged_values, index=dfc.index, columns=self.lag_names)
         else:
             feat_df_stacked = pd.DataFrame(index=dfc.index)
@@ -595,7 +622,7 @@ class panel_forecaster:
         y_lists: Dict[str, list] = {col: self.wide_trans[col].tolist() for col in self.series_ids}
         raw_forecasts = {s: np.zeros(H, dtype=np.float64) for s in self.series_ids}
 
-        idx_list = prep_exog.index.unique().tolist() if exog is not None else list(range(H))
+        idx_list = prep_exog.index.unique().sort_values().tolist() if exog is not None else list(range(H))
 
         series_ids = self.series_ids
         N = len(series_ids)
@@ -629,7 +656,10 @@ class panel_forecaster:
                     if self.lag_transform is not None:
                         s_arr = np.asarray(y_lists[s])
                         for func in self.lag_transform:
-                            lag_res = func(s_arr)
+                            try:
+                                lag_res = func(s_arr, is_forecast=True)
+                            except TypeError:
+                                lag_res = func(s_arr)
                             row_vals.append(np.asarray(lag_res)[-1])
                     step_lag_rows.append(row_vals)
                 self.lagged_forecasts = np.asarray(step_lag_rows, dtype=np.float64) # shape (N, len(self.lag_names))
@@ -690,7 +720,8 @@ class panel_forecaster:
                 )
 
             pred_series = np.nan_to_num(pred_series, nan=0.0, posinf=0.0, neginf=0.0)
-            pred_series = np.clip(pred_series, a_min=0.0, a_max=None)
+            if not meta.get('has_neg', False):
+                pred_series = np.clip(pred_series, a_min=0.0, a_max=None)
             forecasts[s] = pred_series
 
         return forecasts
@@ -734,40 +765,27 @@ class panel_forecaster:
                     sub_preds = meta['scaler'].inverse_transform(sub_preds.reshape(-1, 1)).ravel()
                     sub_y = meta['scaler'].inverse_transform(sub_y.reshape(-1, 1)).ravel()
 
-                if meta.get('seasonal_diff') is not None:
-                    sub_preds = invert_seasonal_diff(meta['orig_before_sdiff'], sub_preds, meta['seasonal_diff'])
-                    sub_y = invert_seasonal_diff(meta['orig_before_sdiff'], sub_y, meta['seasonal_diff'])
-
-                if meta.get('difference') is not None:
-                    sub_preds = undiff_ts(meta['orig_before_diff'], sub_preds, n=meta['difference'])
-                    sub_y = undiff_ts(meta['orig_before_diff'], sub_y, n=meta['difference'])
-
-                if meta.get('trend_type') is not None:
-                    if meta.get('trend_vals') is not None:
-                        t_vals = meta['trend_vals']
-                        if len(t_vals) >= len(sub_preds):
-                            t_slice = t_vals[-len(sub_preds):]
-                            sub_preds = sub_preds + t_slice
-                            sub_y = sub_y + t_slice
+                resid_pre_bc = sub_y - sub_preds
+                orig_vals = meta['orig_series'].loc[s_df.index].to_numpy(dtype=np.float64)
 
                 if meta.get('box_cox', False):
+                    bc_actual = meta['after_boxcox'].loc[s_df.index].to_numpy(dtype=np.float64)
+                    bc_fitted = bc_actual - resid_pre_bc
                     lmda = meta['lmda']
                     if lmda is not None and lmda != 0:
                         min_val = -1.0 / lmda + 1e-6 if lmda > 0 else -1e6
-                        sub_preds = np.maximum(sub_preds, min_val)
-                        sub_y = np.maximum(sub_y, min_val)
+                        bc_fitted = np.maximum(bc_fitted, min_val)
                     sub_preds = back_box_cox_transform(
-                        y_pred=sub_preds, lmda=meta['lmda'],
+                        y_pred=bc_fitted, lmda=meta['lmda'],
                         shift=meta['is_zero'], box_cox_biasadj=meta.get('biasadj', False)
                     )
-                    sub_y = back_box_cox_transform(
-                        y_pred=sub_y, lmda=meta['lmda'],
-                        shift=meta['is_zero'], box_cox_biasadj=meta.get('biasadj', False)
-                    )
+                else:
+                    sub_preds = orig_vals - resid_pre_bc
 
                 sub_preds = np.nan_to_num(sub_preds, nan=0.0, posinf=0.0, neginf=0.0)
-                sub_preds = np.clip(sub_preds, a_min=0.0, a_max=None)
-                sub_resid = sub_y - sub_preds
+                if not meta.get('has_neg', False):
+                    sub_preds = np.clip(sub_preds, a_min=0.0, a_max=None)
+                sub_resid = orig_vals - sub_preds
 
                 fitted_dict[s] = sub_preds
                 resid_dict[s] = sub_resid
@@ -808,7 +826,7 @@ class panel_forecaster:
         pd.DataFrame
             DataFrame containing detailed cross-validation results with columns: fold, id_col, cutoff_date, horizon, y_true, y_pred.
         """
-        dfc = df.copy()
+        dfc = df.copy().sort_index(kind="stable")
         series_ids = sorted(dfc[self.id_col].unique().tolist())
 
         if ref_series_id is None:

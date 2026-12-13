@@ -18,7 +18,9 @@ from ..statstools import lr_trend_model, forecast_trend
 import warnings
 warnings.filterwarnings("ignore")
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
+from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import TargetEncoder
 
 class ml_multi_output_forecaster:
     def __init__(
@@ -306,19 +308,25 @@ class ml_multi_output_forecaster:
         if not all(col in dfc.columns for col in self.target_cols):
             return dfc.dropna()
 
+        self.exog_cols_ = [c for c in dfc.columns if c not in self.target_cols]
         self.orig_target = dfc[self.target_cols].values
+        self.has_neg: Dict[str, bool] = {col: bool((dfc[col] < 0).any()) for col in self.target_cols}
         # ── Box-Cox ───────────────────────────────────────────────────────────
         if self.box_cox is not None:
             self.is_zeros: Dict[str, bool] = {}
             self.trans_data: Dict[str, np.ndarray] = {}
+            self.fitted_lamdas: Dict[str, Optional[float]] = {}
             for col in self.target_cols:
                 if self.box_cox.get(col, False):
-                    self.is_zeros[col] = (dfc[col] < 1).any()
-                    trans_data, self.lamdas[col] = box_cox_transform(
+                    self.is_zeros[col] = bool((dfc[col] < 1).any())
+                    trans_data, est_lmda = box_cox_transform(
                         x=dfc[col], shift=self.is_zeros[col], box_cox_lmda=self.lamdas[col]
                     )
+                    self.fitted_lamdas[col] = est_lmda
                     dfc[col] = trans_data
                     self.trans_data[col] = trans_data
+                else:
+                    self.fitted_lamdas[col] = None
 
         # ── Trend removal ─────────────────────────────────────────────────────
         if self.trend is not None:
@@ -369,6 +377,11 @@ class ml_multi_output_forecaster:
                 self.orig_ds[col] = dfc[col].tolist()
                 dfc[col] = seasonal_diff(dfc[col], s)
 
+        # Save full pre-dropna transformed target history so short series (T < 2*max_lag) work in forecast()
+        self.full_trans_targets: Dict[str, np.ndarray] = {
+            col: dfc[col].to_numpy(dtype=np.float64) for col in self.target_cols
+        }
+
         # ── Lag features ──────────────────────────────────────────────────────
         if self.n_lag is not None:
             for col, lags in self.n_lag.items():
@@ -405,9 +418,16 @@ class ml_multi_output_forecaster:
         if self.cat_encoder is not None:
             if all(col in df.columns for col in self.target_cols):
                 num_cols = [c for c in df.columns if c not in self.cat_variables + self.target_cols]
+                enc_inst = clone(self.cat_encoder)
+                if hasattr(enc_inst, "sparse_output") and getattr(enc_inst, "sparse_output", False):
+                    enc_inst.set_params(sparse_output=False)
+                if hasattr(enc_inst, "sparse") and getattr(enc_inst, "sparse", False):
+                    enc_inst.set_params(sparse=False)
+                if isinstance(enc_inst, TargetEncoder) and getattr(enc_inst, "target_type", "auto") == "auto":
+                    enc_inst.set_params(target_type="continuous")
 
                 self.preprocess = ColumnTransformer(
-                    transformers=[("cat", self.cat_encoder, self.cat_variables), ("num", "passthrough", num_cols)],
+                    transformers=[("cat", enc_inst, self.cat_variables), ("num", "passthrough", num_cols)],
                     remainder="drop",
                     verbose_feature_names_out=False
                 ).set_output(transform="pandas")
@@ -514,7 +534,7 @@ class ml_multi_output_forecaster:
                 if self.box_cox.get(col, False):
                     bc_fitted = self.trans_data[col][-fit_len:] - self.in_samp_resids[col]
                     self.fitted_values[col] = back_box_cox_transform(
-                        y_pred=bc_fitted, lmda=self.lamdas[col],
+                        y_pred=bc_fitted, lmda=self.fitted_lamdas[col],
                         shift=self.is_zeros.get(col, False), box_cox_biasadj=self.biasadj[col]
                     )
                     self.in_samp_resids[col] = self.orig_target[-fit_len:, i] - self.fitted_values[col]
@@ -604,16 +624,18 @@ class ml_multi_output_forecaster:
         Dict[str, np.ndarray]
             Forecasted values for each target, keyed by column name.
         """
-        # Rolling history for each target
+        # Rolling history for each target (full pre-dropna transformed series to prevent short-series IndexError)
         y_lists: Dict[str, list] = {
-            col: self.y[:, i].tolist()
-            for i, col in enumerate(self.target_cols)
+            col: self.full_trans_targets[col].tolist()
+            for col in self.target_cols
         }
 
-        # ── Prepare exog ──────────────────────────────────────────────────────
+        # ── Prepare & align exog ──────────────────────────────────────────────
         if exog is not None:
+            exog = exog.copy()
             if self.cat_variables is not None:
-                exog = self.data_prep(exog)
+                exog = self.create_encoded_features(exog)
+            exog = exog[self.exog_cols_]
 
         # ── Pre-compute trend forecasts ───────────────────────────────────────
         trend_forecasts: Dict[str, np.ndarray] = {}
@@ -672,35 +694,41 @@ class ml_multi_output_forecaster:
             col: np.array(raw_forecasts[col]) for col in self.target_cols
         }
 
-        # Add back removed trend
-        if self.trend is not None:
-            for col in self.trend:
-                forecasts[col] = forecasts[col] + trend_forecasts[col]
-
-        # Invert seasonal differencing
+        # Strict reverse order of data_prep(): seasonal_diff -> difference -> trend -> Box-Cox -> clip
+        # 1. Invert seasonal differencing
         for col, s in self.season_diffs.items():
             if s is not None:
                 forecasts[col] = invert_seasonal_diff(self.orig_ds[col], forecasts[col], s)
 
-        # Invert ordinary differencing
+        # 2. Invert ordinary differencing
         for col, d in self.diffs.items():
             if d is not None:
                 forecasts[col] = undiff_ts(self.origs[col], forecasts[col], d)
 
-        # Non-negativity
-        for col in forecasts:
-            forecasts[col] = np.array([max(0, x) for x in forecasts[col]])
+        # 3. Add back removed trend
+        if self.trend is not None:
+            for col in self.trend:
+                forecasts[col] = forecasts[col] + trend_forecasts[col]
 
-        # Invert Box-Cox
+        # 4. Invert Box-Cox (before any non-negativity clipping)
         if self.box_cox is not None:
             for col in self.target_cols:
                 if self.box_cox.get(col, False):
+                    lmda = self.fitted_lamdas[col]
+                    if lmda is not None and lmda != 0:
+                        min_val = -1.0 / lmda + 1e-6 if lmda > 0 else -1e6
+                        forecasts[col] = np.maximum(forecasts[col], min_val)
                     forecasts[col] = back_box_cox_transform(
                         y_pred=forecasts[col],
-                        lmda=self.lamdas[col],
+                        lmda=lmda,
                         shift=self.is_zeros.get(col, False),
                         box_cox_biasadj=self.biasadj[col]
                     )
+
+        # 5. Non-negativity (applied only on original scale for non-negative training targets)
+        for col in forecasts:
+            if not self.has_neg.get(col, False):
+                forecasts[col] = np.clip(forecasts[col], a_min=0.0, a_max=None)
 
         return forecasts
 
