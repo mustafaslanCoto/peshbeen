@@ -10,6 +10,7 @@ from scipy.stats import boxcox
 from scipy.special import inv_boxcox
 import warnings
 warnings.filterwarnings("ignore")
+import peshbeen._core as _core
 
 #------------------------------------------------------------------------------
 # Box-Cox Transformation Utility Functions
@@ -179,6 +180,26 @@ def fourier_terms(
 
 
 # %% ../nbs/modules/05_transformations.ipynb #aaca54e0
+def _run_rolling_series(data, kind: int, window_size: int, shift: int, min_samples: int, quantile: float, is_forecast: bool) -> pd.Series:
+    if isinstance(data, pd.Series):
+        arr = np.ascontiguousarray(data.to_numpy(dtype=np.float64, copy=False))
+        res = _core.rolling_series_rs(arr, kind, int(window_size), int(shift), int(min_samples), float(quantile), bool(is_forecast))
+        return pd.Series(res, index=data.index, name=data.name)
+    arr = np.ascontiguousarray(data, dtype=np.float64)
+    res = _core.rolling_series_rs(arr, kind, int(window_size), int(shift), int(min_samples), float(quantile), bool(is_forecast))
+    return pd.Series(res)
+
+
+def _run_expanding_series(data, kind: int, shift: int, quantile: float, is_forecast: bool) -> pd.Series:
+    if isinstance(data, pd.Series):
+        arr = np.ascontiguousarray(data.to_numpy(dtype=np.float64, copy=False))
+        res = _core.expanding_series_rs(arr, kind, int(shift), float(quantile), bool(is_forecast))
+        return pd.Series(res, index=data.index, name=data.name)
+    arr = np.ascontiguousarray(data, dtype=np.float64)
+    res = _core.expanding_series_rs(arr, kind, int(shift), float(quantile), bool(is_forecast))
+    return pd.Series(res)
+
+
 class rolling_mean:
     def __init__(self,
                  window_size: int,
@@ -228,13 +249,14 @@ class rolling_mean:
             A Series containing the rolling mean of the input data, shifted and computed according to the specified parameters.
         """
 
-        if is_forecast:
-            # For example, if it's a forecast, for the forecasting next value, we might want to shift by one less than usual to align with the forecasted period
-            return pd.Series(data).shift(self.shift-1).rolling(self.window_size, min_periods=self.min_samples).mean()
-        # If not a forecast, apply the usual shift
-        else:
-            # If not a forecast, apply the usual shift
-            return pd.Series(data).shift(self.shift).rolling(self.window_size, min_periods=self.min_samples).mean()
+        return _run_rolling_series(data, 0, self.window_size, self.shift, self.min_samples, 0.0, is_forecast)
+
+    def last_value(self, data: Union[pd.Series, np.ndarray], is_forecast: bool = True) -> float:
+        arr = np.ascontiguousarray(data.to_numpy(dtype=np.float64, copy=False) if isinstance(data, pd.Series) else data, dtype=np.float64)
+        return _core.rolling_last_rs(arr, 0, int(self.window_size), int(self.shift), int(self.min_samples), 0.0, bool(is_forecast))
+
+    def _rust_spec(self):
+        return (0, int(self.window_size), int(self.shift), int(self.min_samples), 0.0)
         
     def get_name(self):
         return f"rolling_mean_{self.window_size}_{self.shift}"
@@ -291,12 +313,15 @@ class rolling_quantile:
         pd.Series
             A Series containing the rolling quantile of the input data, shifted and computed according to the specified parameters.
         """
-        if is_forecast:
-            return pd.Series(data).shift(self.shift-1).rolling(self.window_size, min_periods=self.min_samples).quantile(self.quantile)
-        # If not a forecast, apply the usual shift
-        else:
-            # If not a forecast, apply the usual shift
-            return pd.Series(data).shift(self.shift).rolling(self.window_size, min_periods=self.min_samples).quantile(self.quantile)
+        return _run_rolling_series(data, 4, self.window_size, self.shift, self.min_samples, self.quantile, is_forecast)
+
+    def last_value(self, data: Union[pd.Series, np.ndarray], is_forecast: bool = True) -> float:
+        arr = np.ascontiguousarray(data.to_numpy(dtype=np.float64, copy=False) if isinstance(data, pd.Series) else data, dtype=np.float64)
+        return _core.rolling_last_rs(arr, 4, int(self.window_size), int(self.shift), int(self.min_samples), float(self.quantile), bool(is_forecast))
+
+    def _rust_spec(self):
+        return (4, int(self.window_size), int(self.shift), int(self.min_samples), float(self.quantile))
+
     def get_name(self):
         return f"rolling_quantile_{self.window_size}_{self.quantile}_{self.shift}"
 
@@ -349,11 +374,15 @@ class rolling_std:
         pd.Series
             A Series containing the rolling standard deviation of the input data, shifted and computed according to the specified parameters.
         """
-        # Return the rolling std with the specified window size and minimum samples
-        if is_forecast:
-            return pd.Series(data).shift(self.shift-1).rolling(self.window_size, min_periods=self.min_samples).std()
-        else:
-            return pd.Series(data).shift(self.shift).rolling(self.window_size, min_periods=self.min_samples).std()
+        return _run_rolling_series(data, 1, self.window_size, self.shift, self.min_samples, 0.0, is_forecast)
+
+    def last_value(self, data: Union[pd.Series, np.ndarray], is_forecast: bool = True) -> float:
+        arr = np.ascontiguousarray(data.to_numpy(dtype=np.float64, copy=False) if isinstance(data, pd.Series) else data, dtype=np.float64)
+        return _core.rolling_last_rs(arr, 1, int(self.window_size), int(self.shift), int(self.min_samples), 0.0, bool(is_forecast))
+
+    def _rust_spec(self):
+        return (1, int(self.window_size), int(self.shift), int(self.min_samples), 0.0)
+
     def get_name(self):
         return f"rolling_std_{self.window_size}_{self.shift}"   
 
@@ -407,13 +436,14 @@ class rolling_min:
             A Series containing the rolling minimum of the input data, shifted and computed according to the specified parameters.
         """
 
-        if is_forecast:
-            # For example, if it's a forecast, for the forecasting next value, we might want to shift by one less than usual to align with the forecasted period
-            return pd.Series(data).shift(self.shift-1).rolling(self.window_size, min_periods=self.min_samples).min()
-        # If not a forecast, apply the usual shift
-        else:
-            # If not a forecast, apply the usual shift
-            return pd.Series(data).shift(self.shift).rolling(self.window_size, min_periods=self.min_samples).min()
+        return _run_rolling_series(data, 2, self.window_size, self.shift, self.min_samples, 0.0, is_forecast)
+
+    def last_value(self, data: Union[pd.Series, np.ndarray], is_forecast: bool = True) -> float:
+        arr = np.ascontiguousarray(data.to_numpy(dtype=np.float64, copy=False) if isinstance(data, pd.Series) else data, dtype=np.float64)
+        return _core.rolling_last_rs(arr, 2, int(self.window_size), int(self.shift), int(self.min_samples), 0.0, bool(is_forecast))
+
+    def _rust_spec(self):
+        return (2, int(self.window_size), int(self.shift), int(self.min_samples), 0.0)
         
     def get_name(self):
         return f"rolling_min_{self.window_size}_{self.shift}"
@@ -468,13 +498,14 @@ class rolling_max:
             A Series containing the rolling maximum of the input data, shifted and computed according to the specified parameters.
         """
 
-        if is_forecast:
-            # For example, if it's a forecast, for the forecasting next value, we might want to shift by one less than usual to align with the forecasted period
-            return pd.Series(data).shift(self.shift-1).rolling(self.window_size, min_periods=self.min_samples).max()
-        # If not a forecast, apply the usual shift
-        else:
-            # If not a forecast, apply the usual shift
-            return pd.Series(data).shift(self.shift).rolling(self.window_size, min_periods=self.min_samples).max()
+        return _run_rolling_series(data, 3, self.window_size, self.shift, self.min_samples, 0.0, is_forecast)
+
+    def last_value(self, data: Union[pd.Series, np.ndarray], is_forecast: bool = True) -> float:
+        arr = np.ascontiguousarray(data.to_numpy(dtype=np.float64, copy=False) if isinstance(data, pd.Series) else data, dtype=np.float64)
+        return _core.rolling_last_rs(arr, 3, int(self.window_size), int(self.shift), int(self.min_samples), 0.0, bool(is_forecast))
+
+    def _rust_spec(self):
+        return (3, int(self.window_size), int(self.shift), int(self.min_samples), 0.0)
         
     def get_name(self):
         return f"rolling_max_{self.window_size}_{self.shift}"
@@ -499,10 +530,15 @@ class expanding_mean:
         
         self.shift = shift
     def __call__(self, data, is_forecast=False):
-        if is_forecast:
-            return pd.Series(data).shift(self.shift-1).expanding().mean()
-        else:
-            return pd.Series(data).shift(self.shift).expanding().mean()
+        return _run_expanding_series(data, 0, self.shift, 0.0, is_forecast)
+
+    def last_value(self, data, is_forecast: bool = True) -> float:
+        arr = np.ascontiguousarray(data.to_numpy(dtype=np.float64, copy=False) if isinstance(data, pd.Series) else data, dtype=np.float64)
+        return _core.expanding_last_rs(arr, 0, int(self.shift), 0.0, bool(is_forecast))
+
+    def _rust_spec(self):
+        return (5, 0, int(self.shift), 1, 0.0)
+
     def get_name(self):
         return f"expanding_mean_{self.shift}"
 
@@ -524,10 +560,15 @@ class expanding_std:
         """
         self.shift = shift
     def __call__(self, data, is_forecast=False):
-        if is_forecast:
-            return pd.Series(data).shift(self.shift-1).expanding().std()
-        else:
-            return pd.Series(data).shift(self.shift).expanding().std()
+        return _run_expanding_series(data, 1, self.shift, 0.0, is_forecast)
+
+    def last_value(self, data, is_forecast: bool = True) -> float:
+        arr = np.ascontiguousarray(data.to_numpy(dtype=np.float64, copy=False) if isinstance(data, pd.Series) else data, dtype=np.float64)
+        return _core.expanding_last_rs(arr, 1, int(self.shift), 0.0, bool(is_forecast))
+
+    def _rust_spec(self):
+        return (6, 0, int(self.shift), 2, 0.0)
+
     def get_name(self):
         return f"expanding_std_{self.shift}"
 
@@ -559,10 +600,15 @@ class expanding_quantile:
         """
         Compute the expanding quantile.
         """
-        if is_forecast:
-            return pd.Series(data).shift(self.shift-1).expanding().quantile(self.quantile)
-        else:
-            return pd.Series(data).shift(self.shift).expanding().quantile(self.quantile)
+        return _run_expanding_series(data, 2, self.shift, self.quantile, is_forecast)
+
+    def last_value(self, data, is_forecast: bool = True) -> float:
+        arr = np.ascontiguousarray(data.to_numpy(dtype=np.float64, copy=False) if isinstance(data, pd.Series) else data, dtype=np.float64)
+        return _core.expanding_last_rs(arr, 2, int(self.shift), float(self.quantile), bool(is_forecast))
+
+    def _rust_spec(self):
+        return (7, 0, int(self.shift), 1, float(self.quantile))
+
     def get_name(self):
         return f"expanding_quantile_{self.quantile}_{self.shift}"   
         

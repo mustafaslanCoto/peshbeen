@@ -4,7 +4,11 @@
 from __future__ import annotations
 import numpy as np
 import pandas as pd
+import peshbeen._core as _core
 ArrayLike = np.ndarray|list|pd.Series
+
+def _to_f64(arr: ArrayLike) -> np.ndarray:
+    return np.ascontiguousarray(arr, dtype=np.float64).ravel()
 
 def MAPE(
     y_true: ArrayLike,
@@ -26,11 +30,8 @@ def MAPE(
     float
         The MAPE value rounded to 2 decimal places.
     """
-    if len(y_true) != len(y_pred):
-        raise ValueError("Input arrays must have the same length.")
-    y_true = np.array(y_true)
-    y_pred = np.array(y_pred)
-    return round(np.mean(np.abs((y_true - y_pred) / y_true)), 2)
+    return float(_core.mape_rs(_to_f64(y_true), _to_f64(y_pred)))
+
 
 # %% auto #0
 __all__ = ['ArrayLike', 'MAPE', 'SMAPE', 'WMAPE', 'MAE', 'MSE', 'RMSE', 'SRMSE', 'RMSSE', 'MASE', 'CFE', 'CFE_ABS']
@@ -58,13 +59,7 @@ def SMAPE(
         The SMAPE value rounded to 2 decimal places.
     """
 
-    if len(y_true) != len(y_pred):
-        raise ValueError("Input arrays must have the same length.")
-    y_true = np.array(y_true)
-    y_pred = np.array(y_pred)
-    return 1 / len(y_true) * np.sum(
-        2 * np.abs(y_pred - y_true) / (np.abs(y_true) + np.abs(y_pred)) * 100
-    )
+    return float(_core.smape_rs(_to_f64(y_true), _to_f64(y_pred)))
 
 # %% ../nbs/modules/01_metrics.ipynb #d40468fe
 ArrayLike = np.ndarray|list|pd.Series
@@ -88,11 +83,7 @@ def WMAPE(
     float
         The WMAPE value.
     """
-    if len(y_true) != len(y_pred):
-        raise ValueError("Input arrays must have the same length.")
-    y_true = np.array(y_true)
-    y_pred = np.array(y_pred)
-    return np.sum(np.abs(y_true - y_pred)) / np.sum(y_true)
+    return float(_core.wmape_rs(_to_f64(y_true), _to_f64(y_pred)))
 
 # %% ../nbs/modules/01_metrics.ipynb #904eef9e
 ArrayLike = np.ndarray|list|pd.Series
@@ -115,11 +106,7 @@ def MAE(
     float
         The MAE value.
     """
-    if len(y_true) != len(y_pred):
-        raise ValueError("Input arrays must have the same length.")
-    y_true = np.array(y_true)
-    y_pred = np.array(y_pred)
-    return np.mean(np.abs(y_true - y_pred))
+    return float(_core.mae_rs(_to_f64(y_true), _to_f64(y_pred)))
 
 # %% ../nbs/modules/01_metrics.ipynb #fb0bb535
 ArrayLike = np.ndarray|list|pd.Series
@@ -144,11 +131,7 @@ def MSE(
         The MSE value.
     """
 
-    if len(y_true) != len(y_pred):
-        raise ValueError("Input arrays must have the same length.")
-    y_true = np.array(y_true)
-    y_pred = np.array(y_pred)
-    return np.mean((y_true - y_pred) ** 2)
+    return float(_core.mse_rs(_to_f64(y_true), _to_f64(y_pred)))
 
 # %% ../nbs/modules/01_metrics.ipynb #e4e60878
 ArrayLike = np.ndarray|list|pd.Series
@@ -172,14 +155,7 @@ def RMSE(
     float
         The RMSE value.
     """
-    # Ensure both arrays have the same length
-    if len(y_true) != len(y_pred):
-        raise ValueError("Input arrays must have the same length.")
-    # Convert to numpy arrays for element-wise operations
-    y_true = np.array(y_true)
-    y_pred = np.array(y_pred)
-
-    return np.sqrt(np.mean((y_true - y_pred) ** 2))
+    return float(_core.rmse_rs(_to_f64(y_true), _to_f64(y_pred)))
 
 # %% ../nbs/modules/01_metrics.ipynb #453cc8ff
 ArrayLike = np.ndarray|list|pd.Series
@@ -204,17 +180,7 @@ def SRMSE(y_true: ArrayLike,
     float
         The SRMSE value.
     """
-    # Ensure all arrays have the same length
-    if len(y_true) != len(y_pred):
-        raise ValueError("Input arrays must have the same length.")
-
-    # Convert to numpy arrays for element-wise operations
-    y_true = np.array(y_true)
-    y_pred = np.array(y_pred)
-    y_train = np.array(y_train)
-
-
-    return np.sqrt(np.mean((y_true - y_pred) ** 2))/np.mean(y_train)
+    return float(_core.srmse_rs(_to_f64(y_true), _to_f64(y_pred), _to_f64(y_train)))
 
 
 # %% ../nbs/modules/01_metrics.ipynb #1d873c4c
@@ -241,17 +207,7 @@ def RMSSE(y_true: ArrayLike,
     float
         The RMSSE value.
     """
-    # Ensure all arrays have the same length
-    if len(y_true) != len(y_pred):
-        raise ValueError("Input arrays must have the same length.")
-
-    # Convert to numpy arrays for element-wise operations
-    y_true = np.array(y_true)
-    y_pred = np.array(y_pred)
-    y_train = np.array(y_train)
-
-    mse = np.mean((y_true - y_pred) ** 2)
-    return np.sqrt(mse / np.mean(np.diff(y_train) ** 2))
+    return float(_core.rmsse_rs(_to_f64(y_true), _to_f64(y_pred), _to_f64(y_train)))
 
 # %% ../nbs/modules/01_metrics.ipynb #848d0a05
 ArrayLike = np.ndarray|list|pd.Series
@@ -278,22 +234,7 @@ def MASE(y_true: ArrayLike,
         The MASE value.
     """
 
-    # Ensure both arrays have the same length
-    if len(y_true) != len(y_pred):
-        raise ValueError("Input arrays must have the same length.")
-    # Convert to numpy arrays for element-wise operations
-    y_true = np.array(y_true)
-    y_pred = np.array(y_pred)
-    y_train = np.array(y_train)
-    # Calculate the mean absolute error
-    mae = np.mean(np.abs(y_true - y_pred))
-    
-    # Calculate the scaled error
-    scaled_error = np.mean(np.abs(np.diff(y_train)))
-    
-    # Calculate MASE
-
-    return mae / scaled_error
+    return float(_core.mase_rs(_to_f64(y_true), _to_f64(y_pred), _to_f64(y_train)))
 
 
 # %% ../nbs/modules/01_metrics.ipynb #d2752e7f
@@ -316,7 +257,7 @@ def CFE(y_true: ArrayLike,
     float
         The CFE value.
     """
-    return np.cumsum([a - f for a, f in zip(y_true, y_pred)])[-1]
+    return float(_core.cfe_rs(_to_f64(y_true), _to_f64(y_pred)))
 
 # %% ../nbs/modules/01_metrics.ipynb #2b9c7ad0
 ArrayLike = np.ndarray|list|pd.Series
@@ -340,12 +281,4 @@ def CFE_ABS(y_true: ArrayLike,
     float
         The absolute CFE value.
     """
-    # Ensure both arrays have the same length
-    if len(y_true) != len(y_pred):
-        raise ValueError("Input arrays must have the same length.")
-    # Convert to numpy arrays for element-wise operations
-    y_true = np.array(y_true)
-    y_pred = np.array(y_pred)
-    # Calculate cumulative forecast error
-    cfe_t = np.cumsum([a - f for a, f in zip(y_true, y_pred)])
-    return np.abs(cfe_t[-1])
+    return float(_core.cfe_abs_rs(_to_f64(y_true), _to_f64(y_pred)))

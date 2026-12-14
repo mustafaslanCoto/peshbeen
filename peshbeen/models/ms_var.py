@@ -16,11 +16,10 @@ from ..statstools import lr_trend_model, forecast_trend
 # dot not show warnings
 import warnings
 warnings.filterwarnings("ignore")
-from scipy.stats import multivariate_normal
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
-from scipy.special import logsumexp
 from scipy.stats import t
 from sklearn.compose import ColumnTransformer
+import peshbeen._core as _core
 
 
 class ms_var:
@@ -246,6 +245,7 @@ class ms_var:
         else:
             self.pi = np.array(init_state)
 
+        self.is_fitted = False
         if trans_matrix is None:
             self.A = self.rng.dirichlet(np.repeat(transmat_prior, self.N), size=self.N)
         else:
@@ -377,63 +377,26 @@ class ms_var:
         return df_clean
 
     # ─────────────────────────────────────────────────────────────────────────
-    # EMISSIONS
-    # ─────────────────────────────────────────────────────────────────────────
-
-    def _log_emissions(self):
-        N, T = self.N, self.T
-        logB = np.empty((N, T))
-        self.fitted = np.empty((N, T, self.y.shape[1]))
-        for s in range(N):
-            mus = self.X @ self.coeffs[s]
-            self.fitted[s, :, :] = mus
-            for t in range(T):
-                logB[s, t] = multivariate_normal(mean=mus[t], cov=self.covs[s]).logpdf(self.y[t])
-        return logB
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # E-STEP
+    # E-STEP (Rust-accelerated)
     # ─────────────────────────────────────────────────────────────────────────
 
     def _e_step_log(self):
-        N, T = self.N, self.T
-        logA  = np.log(self.A + 1e-300)
-        logpi = np.log(self.pi + 1e-300)
-        logB  = self._log_emissions()
+        x_c = np.ascontiguousarray(self.X, dtype=np.float64)
+        y_c = np.ascontiguousarray(self.y, dtype=np.float64)
+        c_c = np.ascontiguousarray(self.coeffs, dtype=np.float64)
+        cov_c = np.ascontiguousarray(self.covs, dtype=np.float64)
+        pi_c = np.ascontiguousarray(self.pi, dtype=np.float64)
+        a_c = np.ascontiguousarray(self.A, dtype=np.float64)
 
-        # Forward
-        log_alpha = np.empty((N, T))
-        log_alpha[:, 0] = logpi + logB[:, 0]
-        for t in range(1, T):
-            log_alpha[:, t] = logB[:, t] + logsumexp(log_alpha[:, t-1][:, None] + logA, axis=0)
+        loglik, log_alpha, log_beta, gamma, xi, fitted = _core.ms_var_e_step_log(
+            x_c, y_c, c_c, cov_c, pi_c, a_c
+        )
 
-        loglik = logsumexp(log_alpha[:, -1])
-
-        # Backward
-        log_beta = np.full((N, T), 0.0)
-        for t in range(T-2, -1, -1):
-            log_beta[:, t] = logsumexp(logA + (logB[:, t+1] + log_beta[:, t+1])[None, :], axis=1)
-
-        # Gamma
-        log_gamma = log_alpha + log_beta - loglik
-        log_gamma -= logsumexp(log_gamma, axis=0)
-        gamma = np.exp(log_gamma)
-
-        # Xi
-        log_xi = np.empty((N, N, T-1))
-        for t in range(T-1):
-            tmp = log_alpha[:, t][:, None] + logA + (logB[:, t+1] + log_beta[:, t+1])[None, :]
-            tmp -= logsumexp(tmp)
-            log_xi[:, :, t] = tmp
-        xi = np.exp(log_xi)
-
-        assert np.allclose(gamma.sum(axis=0), 1.0, atol=1e-8)
-        assert np.allclose(xi.sum(axis=(0, 1)), 1.0, atol=1e-8)
-
-        self.log_forward  = log_alpha
+        self.fitted = fitted
+        self.log_forward = log_alpha
         self.log_backward = log_beta
-        self.posterior    = gamma
-        self.loglik       = loglik
+        self.posterior = gamma
+        self.loglik = loglik
         return loglik, gamma, xi
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -564,20 +527,36 @@ class ms_var:
 
         self.data_prep(df)
 
-        prev_ll = -np.inf
-        self.log_likelihoods = []
+        x_c = np.ascontiguousarray(self.X, dtype=np.float64)
+        y_c = np.ascontiguousarray(self.y, dtype=np.float64)
+        c_c = np.ascontiguousarray(self.coeffs, dtype=np.float64)
+        cov_c = np.ascontiguousarray(self.covs, dtype=np.float64)
+        pi_c = np.ascontiguousarray(self.pi, dtype=np.float64)
+        a_c = np.ascontiguousarray(self.A, dtype=np.float64)
 
-        for it in range(self.iter):
-            self.EM()
-            if self.verb:
-                print(f"Iter {it}: loglik={self.LL:.4f}")
-            if it > 10 and abs(self.LL - prev_ll) < self.tol:
-                if self.verb:
-                    print("Converged.")
-                break
-            self.log_likelihoods.append(self.LL)
-            prev_ll = self.LL
-
+        (
+            self.coeffs,
+            covs_3d,
+            self.pi,
+            self.A,
+            self.log_forward,
+            self.log_backward,
+            self.posterior,
+            self.fitted,
+            self.loglik,
+            self.log_likelihoods,
+        ) = _core.ms_var_em_fit(
+            x_c, y_c, c_c, cov_c, pi_c, a_c,
+            bool(self.switching_cov), str(self.cvr),
+            1e-5, int(self.iter), float(self.tol), 1e-5, 1e-6
+        )
+        self.covs = [covs_3d[s] for s in range(self.N)]
+        self.LL = self.loglik
+        if self.verb:
+            for it, ll_val in enumerate(self.log_likelihoods):
+                print(f"Iter {it}: loglik={ll_val:.4f}")
+            if len(self.log_likelihoods) < self.iter:
+                print("Converged.")
 
         self.is_fitted = True
         return self.LL
@@ -742,18 +721,29 @@ class ms_var:
         Dict[str, np.ndarray]
             Forecasted values for each target variable, returned as a dictionary keyed by target column name.
         """
-        # Rolling history for each target
-        y_lists: Dict[str, list] = {
-            col: self.y[:, i].tolist()
-            for i, col in enumerate(self.target_cols)
-        }
+        # Rolling history buffers for each target
+        t_init = self.y.shape[0]
+        y_bufs = {}
+        for i, col in enumerate(self.target_cols):
+            buf = np.empty(t_init + H, dtype=np.float64)
+            buf[:t_init] = self.y[:, i]
+            y_bufs[col] = buf
 
         # ── Prepare exog ──────────────────────────────────────────────────────
         if exog is not None:
             exog = self.data_prep(exog)
-            exog = np.array(exog)
-        
-        cons = [1] if self.cons else []
+            exog = np.asarray(exog, dtype=np.float64)
+
+        has_cons = bool(self.cons)
+        n_exo = exog.shape[1] if exog is not None else 0
+        n_lag = sum(len(lags) for lags in self.lags.values())
+        n_tf = sum(len(funcs) for funcs in self.lag_transform.values()) if self.lag_transform is not None else 0
+        inp_buf = np.empty((1 if has_cons else 0) + n_exo + n_lag + n_tf, dtype=np.float64)
+        if has_cons:
+            inp_buf[0] = 1.0
+        off_exo = 1 if has_cons else 0
+        off_lag = off_exo + n_exo
+        off_tf = off_lag + n_lag
 
         # ── Pre-compute trend forecasts ───────────────────────────────────────
         trend_forecasts: Dict[str, np.ndarray] = {}
@@ -769,53 +759,52 @@ class ms_var:
                     trend_forecasts[col] = np.array(self.trend_models[col].forecast(H))
 
         # ── Forward probabilities for H future steps ──────────────────────────
-        logA = np.log(self.A + 1e-300)
-        log_alpha = np.empty((self.N, H))
-        log_alpha[:, 0] = logsumexp(self.log_forward[:, -1][:, None] + logA, axis=0)
-        for t in range(1, H):
-            log_alpha[:, t] = logsumexp(log_alpha[:, t-1][:, None] + logA, axis=0)
-        log_alpha -= logsumexp(log_alpha, axis=0)
-        self.forecast_forward = np.exp(log_alpha)
+        self.forecast_forward = _core.ms_forecast_forward(
+            np.ascontiguousarray(self.log_forward[:, -1], dtype=np.float64),
+            np.ascontiguousarray(self.A, dtype=np.float64),
+            int(H),
+        )
         self.state_forecasts = np.argmax(self.forecast_forward, axis=0)
 
         # ── Recursive forecast loop ───────────────────────────────────────────
-        raw_forecasts: Dict[str, list] = {col: [] for col in self.target_cols}
+        n_targets = len(self.target_cols)
+        raw_forecasts = {col: np.empty(H, dtype=np.float64) for col in self.target_cols}
+        coeffs = self.coeffs  # shape: (N, P, n_targets)
 
         for t in range(H):
-            # Exogenous features for step t
-            exo_inp = exog[t].tolist() if exog is not None else []
+            curr_len = t_init + t
+            if exog is not None:
+                inp_buf[off_exo:off_lag] = exog[t]
 
-            # Lag features
-            inp_lag = []
+            pos = off_lag
             for col, lags in self.lags.items():
-                inp_lag.extend([y_lists[col][-x] for x in lags])
+                buf = y_bufs[col]
+                for x in lags:
+                    inp_buf[pos] = buf[curr_len - x]
+                    pos += 1
 
-            # Lag-transform features
-            transform_lag = []
             if self.lag_transform is not None:
                 for col, funcs in self.lag_transform.items():
-                    series_array = np.array(y_lists[col])
+                    hist_view = y_bufs[col][:curr_len]
                     for func in funcs:
-                        transform_lag.append(func(series_array, is_forecast=True).to_numpy()[-1])
+                        if hasattr(func, "last_value"):
+                            inp_buf[pos] = func.last_value(hist_view, is_forecast=True)
+                        else:
+                            inp_buf[pos] = float(np.asarray(func(hist_view, is_forecast=True))[-1])
+                        pos += 1
 
-            inp = np.array(cons + exo_inp + inp_lag + transform_lag)
+            # State-weighted prediction: coeffs @ inp_buf -> (N, n_targets)
+            mus_all = np.einsum("spd,p->sd", coeffs, inp_buf)
+            w_t = self.forecast_forward[:, t]
+            preds = w_t @ mus_all  # shape: (n_targets,)
 
-            # State-weighted prediction
-            state_preds: Dict[str, np.ndarray] = {col: np.zeros(self.N) for col in self.target_cols}
-            for j in range(self.N):
-                mus = inp @ self.coeffs[j]   # shape: (n_targets,)
-                for i, col in enumerate(self.target_cols):
-                    state_preds[col][j] = mus[i]
-
-            for col in self.target_cols:
-                pred = np.sum(self.forecast_forward[:, t] * state_preds[col])
-                raw_forecasts[col].append(pred)
-                y_lists[col].append(pred)
+            for i, col in enumerate(self.target_cols):
+                p_i = float(preds[i])
+                raw_forecasts[col][t] = p_i
+                y_bufs[col][curr_len] = p_i
 
         # ── Post-processing ───────────────────────────────────────────────────
-        forecasts: Dict[str, np.ndarray] = {
-            col: np.array(raw_forecasts[col]) for col in self.target_cols
-        }
+        forecasts: Dict[str, np.ndarray] = raw_forecasts
 
         # Add back removed trend
         if self.trend is not None:
@@ -834,7 +823,7 @@ class ms_var:
 
         # Non-negativity
         for col in forecasts:
-            forecasts[col] = np.array([max(0, x) for x in forecasts[col]])
+            forecasts[col] = np.maximum(forecasts[col], 0.0)
 
         # Invert Box-Cox
         if self.box_cox is not None:
@@ -907,7 +896,7 @@ class ms_var:
         )
         state_probs.index = [f"regime_{i+1}" for i in range(self.N)]
         state_probs[state_probs.select_dtypes(include='number').columns] = (
-            state_probs.select_dtypes(include='number').applymap(lambda x: f"{x:.3f}")
+            state_probs.select_dtypes(include='number').map(lambda x: f"{x:.3f}")
         )
         self.regime_probs = state_probs.T
 
@@ -919,7 +908,7 @@ class ms_var:
         )
         tm_df = tm.reset_index().rename(columns={"index": ""})
         tm_df[tm_df.select_dtypes(include='number').columns] = (
-            tm_df.select_dtypes(include='number').applymap(lambda x: f"{x:.3f}")
+            tm_df.select_dtypes(include='number').map(lambda x: f"{x:.3f}")
         )
         self.tm_df = tm_df
 
@@ -952,7 +941,7 @@ class ms_var:
             cov_df = pd.DataFrame(self.covs[s], columns=self.target_cols, index=self.target_cols)
             cov_df = cov_df.reset_index().rename(columns={"index": ""})
             cov_df[cov_df.select_dtypes(include='number').columns] = (
-                cov_df.select_dtypes(include='number').applymap(lambda x: f"{x:.3f}")
+                cov_df.select_dtypes(include='number').map(lambda x: f"{x:.3f}")
             )
             return cov_df
 

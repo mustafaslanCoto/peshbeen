@@ -500,18 +500,31 @@ class var:
         Dict[str, np.ndarray]
             Forecasted values for each target, keyed by column name.
         """
-        # Rolling history for each target
-        y_lists: Dict[str, list] = {
-            col: self.y[:, i].tolist()
-            for i, col in enumerate(self.target_cols)
-        }
+        # Rolling history buffers for each target
+        t_init = self.y.shape[0]
+        y_bufs = {}
+        for i, col in enumerate(self.target_cols):
+            buf = np.empty(t_init + H, dtype=np.float64)
+            buf[:t_init] = self.y[:, i]
+            y_bufs[col] = buf
 
         # ── Prepare exog ──────────────────────────────────────────────────────
         if exog is not None:
             exog = self.data_prep(exog)
-            exog = np.array(exog)
+            exog = np.asarray(exog, dtype=np.float64)
 
-        cons = [1] if self.cons else []
+        has_cons = bool(self.cons)
+        n_exo = exog.shape[1] if exog is not None else 0
+        n_lag = sum(
+            (len(lags) if isinstance(lags, list) else lags)
+            for lags in self.n_lag.values()
+        ) if self.n_lag is not None else 0
+        n_tf = sum(len(funcs) for funcs in self.lag_transform.values()) if self.lag_transform is not None else 0
+        inp_buf = np.empty((1 if has_cons else 0) + n_exo + n_lag + n_tf, dtype=np.float64)
+        if has_cons:
+            inp_buf[0] = 1.0
+        off_exo = 1 if has_cons else 0
+        off_lag = off_exo + n_exo
 
         # ── Pre-compute trend forecasts ───────────────────────────────────────
         trend_forecasts: Dict[str, np.ndarray] = {}
@@ -528,38 +541,39 @@ class var:
                     trend_forecasts[col] = np.array(self.trend_models[col].forecast(H))
 
         # ── Recursive forecast loop ───────────────────────────────────────────
-        raw_forecasts: Dict[str, list] = {col: [] for col in self.target_cols}
+        raw_forecasts: Dict[str, np.ndarray] = {col: np.empty(H, dtype=np.float64) for col in self.target_cols}
+        coeffs_T = self.coeffs.T
 
         for t in range(H):
-            # Exogenous features for step t
-            exo_inp = exog[t].tolist() if exog is not None else []
-
-            # Lag features
-            inp_lag = []
+            curr_len = t_init + t
+            if exog is not None:
+                inp_buf[off_exo:off_lag] = exog[t]
+            pos = off_lag
             if self.n_lag is not None:
                 for col, lags in self.n_lag.items():
+                    buf = y_bufs[col]
                     lag_used = lags if isinstance(lags, list) else range(1, lags + 1)
-                    inp_lag.extend([y_lists[col][-x] for x in lag_used])
-
-            # Lag-transform features
-            transform_lag = []
+                    for x in lag_used:
+                        inp_buf[pos] = buf[curr_len - x]
+                        pos += 1
             if self.lag_transform is not None:
                 for col, funcs in self.lag_transform.items():
-                    series_array = np.array(y_lists[col])
+                    hist_view = y_bufs[col][:curr_len]
                     for func in funcs:
-                        transform_lag.append(func(series_array, is_forecast=True).to_numpy()[-1])
+                        if hasattr(func, "last_value"):
+                            inp_buf[pos] = func.last_value(hist_view, is_forecast=True)
+                        else:
+                            inp_buf[pos] = float(np.asarray(func(hist_view, is_forecast=True))[-1])
+                        pos += 1
 
-            inp = cons + exo_inp + inp_lag + transform_lag
-            pred = self.predict(inp)
-
+            pred = coeffs_T @ inp_buf
             for i, col in enumerate(self.target_cols):
-                raw_forecasts[col].append(pred[i])
-                y_lists[col].append(pred[i])
+                p_i = float(pred[i])
+                raw_forecasts[col][t] = p_i
+                y_bufs[col][curr_len] = p_i
 
         # ── Post-processing ───────────────────────────────────────────────────
-        forecasts: Dict[str, np.ndarray] = {
-            col: np.array(raw_forecasts[col]) for col in self.target_cols
-        }
+        forecasts: Dict[str, np.ndarray] = raw_forecasts
 
         # Add back removed trend
         if self.trend is not None:
@@ -578,7 +592,7 @@ class var:
 
         # Non-negativity
         for col in forecasts:
-            forecasts[col] = np.array([max(0, x) for x in forecasts[col]])
+            forecasts[col] = np.maximum(forecasts[col], 0.0)
 
         # Invert Box-Cox
         if self.box_cox is not None:

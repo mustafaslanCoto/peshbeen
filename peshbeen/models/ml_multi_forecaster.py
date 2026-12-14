@@ -565,70 +565,128 @@ class ml_multi_forecaster:
 
         if exog is not None:
             if not isinstance(exog, pd.DataFrame):
-                raise ValueError("Exogenous features must be provided as a pandas DataFrame.")  
+                raise ValueError("Exogenous features must be provided as a pandas DataFrame.")
             prep_exog = self.data_prep(exog)
-        y_lists: Dict[str, list] = {col: self.wide_trans[col].tolist() for col in self.series_ids}
-        raw_forecasts = {s: np.zeros(H, dtype=np.float64) for s in self.series_ids}
-
-        idx_list = prep_exog.index.unique().sort_values().tolist() if exog is not None else list(range(H))
 
         series_ids = self.series_ids
         N = len(series_ids)
-        
+        wide_arr = self.wide_trans[series_ids].to_numpy(dtype=np.float64)
+        t_init = wide_arr.shape[0]
+        hist_buf = np.empty((N, t_init + H), dtype=np.float64)
+        hist_buf[:, :t_init] = wide_arr.T
+        raw_forecasts = {s: np.empty(H, dtype=np.float64) for s in series_ids}
 
-        # # Encoded series ID features (precomputed during fit/data_prep, invariant across horizons)
-        for t in range(H):
-            # Exogenous features for step t
-            if exog is not None:
-                x_var = prep_exog.loc[idx_list[t]]
+        if exog is not None:
+            idx_list = prep_exog.index.unique().sort_values().tolist()
+            groups = {k: g for k, g in prep_exog.groupby(level=0, sort=False)}
+            x_var_steps = []
+            for t in range(H):
+                x_var = groups[idx_list[t]]
                 if self.id_col in x_var.columns:
-                    x_var = x_var.set_index(self.id_col).reindex(self.series_ids).reset_index() # Ensure x_var is ordered by series_ids           
-                    ## make sure the id_col is a categorical with the same categories as during fit
-                    x_var[self.id_col] = pd.Categorical(x_var[self.id_col], dtype=self.cat_type)
+                    if x_var[self.id_col].tolist() != series_ids:
+                        x_var = x_var.set_index(self.id_col).reindex(series_ids).reset_index()
+                    if self.id_col_encoder is not None:
+                        x_var = x_var.drop(columns=[self.id_col])
+                    else:
+                        x_var = x_var.copy()
+                        x_var[self.id_col] = pd.Categorical(x_var[self.id_col], dtype=self.cat_type)
+                x_var_steps.append(x_var)
+            x_var_const = None
+        else:
+            x_var_const = pd.DataFrame({self.id_col: series_ids})
+            if self.id_col_encoder is not None and hasattr(self, "id_preprocess") and self.id_preprocess is not None:
+                X_enc = self.id_preprocess.transform(x_var_const[[self.id_col]])
+                if self.id_col in X_enc.columns:
+                    X_enc = X_enc.rename(columns={self.id_col: f"{self.id_col}_encoded"})
+                x_var_const = X_enc
+            elif self.cat_type is not None:
+                x_var_const[self.id_col] = pd.Categorical(x_var_const[self.id_col], dtype=self.cat_type)
+            x_var_steps = None
 
+        has_native_cats = (
+            self.id_col_encoder is None
+            or (self.cat_variables is not None and self.cat_encoder is None)
+        )
+        tf_per_series = [
+            (s_idx, self._get_per_series_param(self.lag_transform, s, None))
+            for s_idx, s in enumerate(series_ids)
+        ] if self.lag_transform is not None else []
+        lags_per_series = [(s_idx, self.normalized_lags[s]) for s_idx, s in enumerate(series_ids)]
+
+        if not has_native_cats:
+            step_X = np.empty((N, len(self.X_cols)), dtype=np.float64)
+            col_to_idx = {c: i for i, c in enumerate(self.X_cols)}
+            lag_indices = [col_to_idx[c] for c in self.lag_names]
+            if x_var_const is not None:
+                const_cols = list(x_var_const.columns)
+                const_idx = [col_to_idx[c] for c in const_cols]
+                step_X[:, const_idx] = x_var_const.to_numpy(dtype=np.float64)
+                exog_mats = None
+                exog_indices = None
             else:
-                x_var = pd.DataFrame({self.id_col: series_ids})
-                if self.id_col_encoder is not None and hasattr(self, "id_preprocess") and self.id_preprocess is not None:
-                    X_enc = self.id_preprocess.transform(x_var[[self.id_col]])
-                    if self.id_col in X_enc.columns:
-                        X_enc = X_enc.rename(columns={self.id_col: f"{self.id_col}_encoded"})
-                    x_var = pd.concat([x_var, X_enc], axis=1)
-                elif self.cat_type is not None:
-                    x_var[self.id_col] = pd.Categorical(x_var[self.id_col], dtype=self.cat_type)
-            
-            # Build lagged and lag_transform features for step t (using is_forecast=True for transforms)
-            lag_vals = [y_lists[s][-lg] for s in series_ids for lg in self.normalized_lags[s]]
-            if self.lag_transform is not None:
-                for s in series_ids:
-                    s_lag_tf = self._get_per_series_param(self.lag_transform, s, None)
-                    if s_lag_tf is not None:
-                        s_arr = np.asarray(y_lists[s])
-                        for func in s_lag_tf:
+                exog_cols = list(x_var_steps[0].columns)
+                exog_indices = [col_to_idx[c] for c in exog_cols]
+                exog_mats = [xv[exog_cols].to_numpy(dtype=np.float64) for xv in x_var_steps]
+            use_ndarray = True
+        else:
+            if x_var_const is not None:
+                const_dict = {c: x_var_const[c].reset_index(drop=True) for c in x_var_const.columns}
+                exog_dicts = None
+            else:
+                const_dict = None
+                exog_dicts = [{c: xv[c].reset_index(drop=True) for c in xv.columns} for xv in x_var_steps]
+
+        n_lag_total = len(self.lag_names)
+        lag_vec = np.empty(n_lag_total, dtype=np.float64)
+
+        for t in range(H):
+            curr_len = t_init + t
+            pos = 0
+            for s_idx, s_lags in lags_per_series:
+                row_s = hist_buf[s_idx]
+                for lg in s_lags:
+                    lag_vec[pos] = row_s[curr_len - lg]
+                    pos += 1
+            for s_idx, s_lag_tf in tf_per_series:
+                if s_lag_tf is not None:
+                    s_arr = hist_buf[s_idx, :curr_len]
+                    for func in s_lag_tf:
+                        if hasattr(func, "last_value"):
+                            lag_vec[pos] = func.last_value(s_arr, is_forecast=True)
+                        else:
                             try:
                                 lag_res = func(s_arr, is_forecast=True)
                             except TypeError:
                                 lag_res = func(s_arr)
-                            lag_vals.append(np.asarray(lag_res)[-1])
-            self.lagged_forecasts = np.asarray(lag_vals, dtype=np.float64)
+                            lag_vec[pos] = float(np.asarray(lag_res)[-1])
+                        pos += 1
+            self.lagged_forecasts = lag_vec.copy()
 
-            
-            x_var_features = x_var.drop(columns=[self.id_col]) if (self.id_col_encoder is not None and self.id_col in x_var.columns) else x_var
-            repeated_lagged_forecasts = np.tile(self.lagged_forecasts, (N, 1)) if self.lagged_forecasts.size > 0 else np.empty((N, 0))
+            if not has_native_cats:
+                if exog_mats is not None:
+                    step_X[:, exog_indices] = exog_mats[t]
+                if n_lag_total > 0:
+                    step_X[:, lag_indices] = lag_vec[None, :]
 
-            if self.lagged_forecasts.size > 0:
-                repeat_lag_df = pd.DataFrame(repeated_lagged_forecasts, index=x_var_features.index, columns=self.lag_names)
-                # Concat positionally to prevent any index alignment mismatch
-                x_full = pd.concat([x_var_features.reset_index(drop=True), repeat_lag_df.reset_index(drop=True)], axis=1)
-                x_full.index = x_var_features.index
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    if use_ndarray:
+                        try:
+                            preds_h = self.model_fit.predict(step_X.copy())
+                        except (ValueError, KeyError, TypeError):
+                            use_ndarray = False
+                            preds_h = self.model_fit.predict(pd.DataFrame(step_X, columns=self.X_cols))
+                    else:
+                        preds_h = self.model_fit.predict(pd.DataFrame(step_X, columns=self.X_cols))
             else:
-                x_full = x_var_features
-            # Strictly ensure feature columns match the exact training column order
-            x_full = x_full[self.X_cols]
-            preds_h = self.model_fit.predict(x_full) # shape (N,)
-            ## update y_lists with new predictions for each series
+                col_dict = dict(const_dict if const_dict is not None else exog_dicts[t])
+                for j, lname in enumerate(self.lag_names):
+                    col_dict[lname] = np.full(N, lag_vec[j], dtype=np.float64)
+                x_full = pd.DataFrame(col_dict)[self.X_cols]
+                preds_h = self.model_fit.predict(x_full)
+
+            hist_buf[:, curr_len] = preds_h
             for s_idx, s in enumerate(series_ids):
-                ## append the new prediction to the corresponding series' history list for use in future lagged features
-                y_lists[s].append(preds_h[s_idx])
                 raw_forecasts[s][t] = preds_h[s_idx]
 
         forecasts = {}

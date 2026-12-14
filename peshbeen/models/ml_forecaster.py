@@ -434,8 +434,10 @@ class ml_forecaster:
             if self.cat_variables is not None:
                 exog = self.data_prep(exog)
 
-        # Rolling lag history
-        lags = self.y.tolist()
+        # Rolling lag history (preallocated buffer)
+        t_init = len(self.y)
+        y_buf = np.empty(t_init + H, dtype=np.float64)
+        y_buf[:t_init] = self.y
 
         # ── Pre-compute trend forecasts ───────────────────────────────────────
         if self.trend is not None:
@@ -448,40 +450,98 @@ class ml_forecaster:
                 trend_forecast = np.array(self.ets_model_fit.forecast(H))
 
         # ── Recursive forecast loop ───────────────────────────────────────────
-        predictions = []
+        predictions = np.empty(H, dtype=np.float64)
+        has_native_cats = (
+            self.model_name in ["LGBMRegressor", "CatBoostRegressor", "XGBRegressor", "HistGradientBoostingRegressor"]
+            and self.cat_encoder is None
+            and self.cat_variables is not None
+        )
+        n_exo = exog.shape[1] if exog is not None else 0
+        n_lag = len(self.n_lag) if self.n_lag is not None else 0
+        n_tf = len(self.lag_transform) if self.lag_transform is not None else 0
+        n_feat = n_exo + n_lag + n_tf
+        cols = list(self.X.columns)
 
-        for i in range(H):
-            # Exogenous features for step i
-            x_var = exog.iloc[i, :].tolist() if exog is not None else []
+        if not has_native_cats:
+            exog_arr = np.asarray(exog, dtype=np.float64) if exog is not None else None
+            row_buf = np.empty((1, n_feat), dtype=np.float64)
+            use_ndarray = True
 
-            # Lag features
-            inp_lag = []
-            if self.n_lag is not None:
-                inp_lag.extend([lags[-lag] for lag in self.n_lag])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                for i in range(H):
+                    curr_len = t_init + i
+                    pos = 0
+                    if exog_arr is not None:
+                        row_buf[0, :n_exo] = exog_arr[i]
+                        pos = n_exo
+                    if n_lag > 0:
+                        for idx_l, lag in enumerate(self.n_lag):
+                            row_buf[0, pos + idx_l] = y_buf[curr_len - lag]
+                        pos += n_lag
+                    if n_tf > 0:
+                        hist_view = y_buf[:curr_len]
+                        for idx_tf, func in enumerate(self.lag_transform):
+                            if hasattr(func, "last_value"):
+                                row_buf[0, pos + idx_tf] = func.last_value(hist_view, is_forecast=True)
+                            else:
+                                row_buf[0, pos + idx_tf] = float(np.asarray(func(hist_view, is_forecast=True))[-1])
 
-            # Lag-transform features
-            transform_lag = []
-            if self.lag_transform is not None:
-                series_array = np.array(lags)
-                for func in self.lag_transform:
-                    transform_lag.append(func(series_array, is_forecast=True).to_numpy()[-1])
-
-            inp = x_var + inp_lag + transform_lag
-            df_inp = pd.DataFrame(np.array(inp).reshape(1, -1), columns=self.X.columns)
-
-            if (self.model_name in ['LGBMRegressor', 'CatBoostRegressor', 'XGBRegressor', 'HistGradientBoostingRegressor']) and self.cat_encoder is None:
-                for c in df_inp.columns:
-                    if c in (self.cat_variables or []):
-                        df_inp[c] = df_inp[c].astype(self.X[c].dtype if hasattr(self, 'X') and c in self.X.columns and isinstance(self.X[c].dtype, pd.CategoricalDtype) else 'category')
+                    if use_ndarray:
+                        try:
+                            pred = float(self.model_fit.predict(row_buf.copy())[0])
+                        except (ValueError, KeyError, TypeError):
+                            use_ndarray = False
+                            df_inp = pd.DataFrame(row_buf, columns=cols)
+                            pred = float(self.model_fit.predict(df_inp)[0])
                     else:
-                        df_inp[c] = df_inp[c].astype('float64')
+                        df_inp = pd.DataFrame(row_buf, columns=cols)
+                        pred = float(self.model_fit.predict(df_inp)[0])
 
-            pred = self.model_fit.predict(df_inp)[0]
-            lags.append(pred)
-            predictions.append(pred)
+                    y_buf[curr_len] = pred
+                    predictions[i] = pred
+        else:
+            cat_set = set(self.cat_variables or [])
+            exog_prep = exog.iloc[:H].copy() if exog is not None else None
+            if exog_prep is not None:
+                for c in exog_prep.columns:
+                    if c in cat_set:
+                        dt = self.X[c].dtype if hasattr(self, "X") and c in self.X.columns and isinstance(self.X[c].dtype, pd.CategoricalDtype) else "category"
+                        exog_prep[c] = exog_prep[c].astype(dt)
+                    else:
+                        exog_prep[c] = exog_prep[c].astype("float64")
+            exog_cols = list(exog_prep.columns) if exog_prep is not None else []
+            lag_col_names = cols[n_exo:]
+            lag_arr = np.empty(n_lag + n_tf, dtype=np.float64)
+
+            for i in range(H):
+                curr_len = t_init + i
+                pos = 0
+                if n_lag > 0:
+                    for idx_l, lag in enumerate(self.n_lag):
+                        lag_arr[pos + idx_l] = y_buf[curr_len - lag]
+                    pos += n_lag
+                if n_tf > 0:
+                    hist_view = y_buf[:curr_len]
+                    for idx_tf, func in enumerate(self.lag_transform):
+                        if hasattr(func, "last_value"):
+                            lag_arr[pos + idx_tf] = func.last_value(hist_view, is_forecast=True)
+                        else:
+                            lag_arr[pos + idx_tf] = float(np.asarray(func(hist_view, is_forecast=True))[-1])
+
+                row_dict = {}
+                for c_idx, c_name in enumerate(exog_cols):
+                    row_dict[c_name] = exog_prep[c_name].iloc[i:i + 1].reset_index(drop=True)
+                for l_idx, l_name in enumerate(lag_col_names):
+                    row_dict[l_name] = np.array([lag_arr[l_idx]], dtype=np.float64)
+                df_inp = pd.DataFrame(row_dict)[cols]
+
+                pred = float(self.model_fit.predict(df_inp)[0])
+                y_buf[curr_len] = pred
+                predictions[i] = pred
 
         # ── Post-processing ───────────────────────────────────────────────────
-        forecasts = np.array(predictions)
+        forecasts = predictions
 
         # Add back removed trend
         if self.trend is not None:
@@ -497,7 +557,7 @@ class ml_forecaster:
             forecasts = undiff_ts(self.orig, forecasts, self.difference)
 
         # Non-negativity
-        forecasts = np.array([max(0, x) for x in forecasts])
+        forecasts = np.maximum(forecasts, 0.0)
 
         # Invert Box-Cox
         if self.box_cox:

@@ -16,9 +16,9 @@ from ..statstools import lr_trend_model, forecast_trend
 # dot not show warnings
 import warnings
 warnings.filterwarnings("ignore")
-from scipy.special import logsumexp
 from scipy.stats import t, norm
 from sklearn.compose import ColumnTransformer
+import peshbeen._core as _core
 
 
 import warnings
@@ -196,6 +196,7 @@ class ms_arr:
         else:
             self.pi = np.array(init_state)
 
+        self.is_fitted = False
         if trans_matrix is None:
             self.A = self.rng.dirichlet(np.repeat(transmat_prior, self.N), size=self.N)
         else:
@@ -356,63 +357,26 @@ class ms_arr:
         self.stds = np.array(stds)
 
     # ─────────────────────────────────────────────────────────────────────────
-    # EMISSIONS
-    # ─────────────────────────────────────────────────────────────────────────
-
-    def _log_emissions(self):
-        N, T = self.N, self.T
-        logB = np.empty((N, T))
-        self.fitted = np.empty((N, T))
-        for s in range(N):
-            mu = self.X @ self.coeffs[s]
-            self.fitted[s, :] = mu
-            logB[s, :] = norm.logpdf(self.y, loc=mu, scale=self.stds[s])
-        return logB
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # E-STEP
+    # EMISSIONS & E-STEP (Rust-accelerated)
     # ─────────────────────────────────────────────────────────────────────────
 
     def _e_step_log(self):
-        N, T = self.N, self.T
-        logA  = np.log(self.A + 1e-300)
-        logpi = np.log(self.pi + 1e-300)
-        logB  = self._log_emissions()
+        x_c = np.ascontiguousarray(self.X, dtype=np.float64)
+        y_c = np.ascontiguousarray(self.y, dtype=np.float64)
+        c_c = np.ascontiguousarray(self.coeffs, dtype=np.float64)
+        s_c = np.ascontiguousarray(self.stds, dtype=np.float64)
+        pi_c = np.ascontiguousarray(self.pi, dtype=np.float64)
+        a_c = np.ascontiguousarray(self.A, dtype=np.float64)
 
-        # Forward
-        log_alpha = np.empty((N, T))
-        log_alpha[:, 0] = logpi + logB[:, 0]
-        
-        for t in range(1, T):
-            log_alpha[:, t] = logB[:, t] + logsumexp(log_alpha[:, t-1][:, None] + logA, axis=0) # shape (N,) + logsumexp shape (N, N) -> (N,)
+        loglik, log_alpha, log_beta, gamma, xi, fitted = _core.ms_arr_e_step_log(
+            x_c, y_c, c_c, s_c, pi_c, a_c
+        )
 
-        loglik = logsumexp(log_alpha[:, -1])
-
-        # Backward
-        log_beta = np.full((N, T), 0.0)
-        for t in range(T-2, -1, -1):
-            log_beta[:, t] = logsumexp(logA + (logB[:, t+1] + log_beta[:, t+1])[None, :], axis=1)
-
-        # Gamma
-        log_gamma = log_alpha + log_beta - loglik
-        log_gamma -= logsumexp(log_gamma, axis=0)
-        gamma = np.exp(log_gamma)
-
-        # Xi
-        log_xi = np.empty((N, N, T-1))
-        for t in range(T-1):
-            tmp = log_alpha[:, t][:, None] + logA + (logB[:, t+1] + log_beta[:, t+1])[None, :]
-            tmp -= logsumexp(tmp)
-            log_xi[:, :, t] = tmp
-        xi = np.exp(log_xi)
-
-        assert np.allclose(gamma.sum(axis=0), 1.0, atol=1e-8)
-        assert np.allclose(xi.sum(axis=(0, 1)), 1.0, atol=1e-8)
-
-        self.log_forward  = log_alpha
+        self.fitted = fitted
+        self.log_forward = log_alpha
         self.log_backward = log_beta
-        self.posterior    = gamma
-        self.loglik       = loglik
+        self.posterior = gamma
+        self.loglik = loglik
         return loglik, gamma, xi
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -491,19 +455,35 @@ class ms_arr:
 
         self.data_prep(df)
 
-        prev_ll = -np.inf
-        self.log_likelihoods = []
+        x_c = np.ascontiguousarray(self.X, dtype=np.float64)
+        y_c = np.ascontiguousarray(self.y, dtype=np.float64)
+        c_c = np.ascontiguousarray(self.coeffs, dtype=np.float64)
+        s_c = np.ascontiguousarray(self.stds, dtype=np.float64)
+        pi_c = np.ascontiguousarray(self.pi, dtype=np.float64)
+        a_c = np.ascontiguousarray(self.A, dtype=np.float64)
 
-        for it in range(self.iter):
-            self.EM()
-            if self.verb:
-                print(f"Iter {it}: loglik={self.LL:.4f}")
-            if it > 10 and abs(self.LL - prev_ll) < self.tol:
-                if self.verb:
-                    print("Converged.")
-                break
-            self.log_likelihoods.append(self.LL)
-            prev_ll = self.LL
+        (
+            self.coeffs,
+            self.stds,
+            self.pi,
+            self.A,
+            self.log_forward,
+            self.log_backward,
+            self.posterior,
+            self.fitted,
+            self.loglik,
+            self.log_likelihoods,
+        ) = _core.ms_arr_em_fit(
+            x_c, y_c, c_c, s_c, pi_c, a_c,
+            bool(self.switching_var), float(self.ridge),
+            int(self.iter), float(self.tol), 1e-5, 1e-5
+        )
+        self.LL = self.loglik
+        if self.verb:
+            for it, ll_val in enumerate(self.log_likelihoods):
+                print(f"Iter {it}: loglik={ll_val:.4f}")
+            if len(self.log_likelihoods) < self.iter:
+                print("Converged.")
         self.is_fitted = True
         return self.LL
 
@@ -617,15 +597,26 @@ class ms_arr:
             Array of H forecasted values for the target variable.
         """
 
-        # Rolling lag history
-        y_list = self.y.tolist()
+        # Rolling lag history (preallocated buffer)
+        t_init = len(self.y)
+        y_buf = np.empty(t_init + H, dtype=np.float64)
+        y_buf[:t_init] = self.y
 
         # ── Prepare exog ──────────────────────────────────────────────────────
         if exog is not None:
             exog = self.data_prep(exog)
-            exog = np.array(exog)
-        
-        cons = [1] if self.cons else []
+            exog = np.asarray(exog, dtype=np.float64)
+
+        has_cons = bool(self.cons)
+        n_exo = exog.shape[1] if exog is not None else 0
+        n_lag = len(self.lags) if self.lags is not None else 0
+        n_tf = len(self.lag_transform) if self.lag_transform is not None else 0
+        inp_buf = np.empty((1 if has_cons else 0) + n_exo + n_lag + n_tf, dtype=np.float64)
+        if has_cons:
+            inp_buf[0] = 1.0
+        off_exo = 1 if has_cons else 0
+        off_lag = off_exo + n_exo
+        off_tf = off_lag + n_lag
 
         # ── Pre-compute trend forecasts ───────────────────────────────────────
         if self.trend is not None:
@@ -638,46 +629,42 @@ class ms_arr:
                 trend_forecast = np.array(self.ets_model_fit.forecast(H))
 
         # ── Forward probabilities for H future steps ──────────────────────────
-        logA = np.log(self.A + 1e-300)
-        log_alpha = np.empty((self.N, H))
-        log_alpha[:, 0] = logsumexp(self.log_forward[:, -1][:, None] + logA, axis=0)
-        for t in range(1, H):
-            log_alpha[:, t] = logsumexp(log_alpha[:, t-1][:, None] + logA, axis=0)
-        log_alpha -= logsumexp(log_alpha, axis=0)
-        self.forecast_forward = np.exp(log_alpha)
+        self.forecast_forward = _core.ms_forecast_forward(
+            np.ascontiguousarray(self.log_forward[:, -1], dtype=np.float64),
+            np.ascontiguousarray(self.A, dtype=np.float64),
+            int(H),
+        )
         self.state_forecasts = np.argmax(self.forecast_forward, axis=0)
         self.forecast_ps = np.zeros((self.N, H))
 
         # ── Recursive forecast loop ───────────────────────────────────────────
-        raw_forecasts = []
+        raw_forecasts = np.empty(H, dtype=np.float64)
+        coeffs = self.coeffs
 
         for t in range(H):
-            # Exogenous features for step t
-            exo_inp = exog[t].tolist() if exog is not None else []
-            
+            curr_len = t_init + t
+            if exog is not None:
+                inp_buf[off_exo:off_lag] = exog[t]
+            if n_lag > 0:
+                for idx_l, l in enumerate(self.lags):
+                    inp_buf[off_lag + idx_l] = y_buf[curr_len - l]
+            if n_tf > 0:
+                hist_view = y_buf[:curr_len]
+                for idx_tf, func in enumerate(self.lag_transform):
+                    if hasattr(func, "last_value"):
+                        inp_buf[off_tf + idx_tf] = func.last_value(hist_view, is_forecast=True)
+                    else:
+                        inp_buf[off_tf + idx_tf] = float(np.asarray(func(hist_view, is_forecast=True))[-1])
 
-            # Lag features
-            inp_lag = [y_list[-l] for l in self.lags] if self.lags is not None else []
-
-            # Lag-transform features
-            transform_lag = []
-            if self.lag_transform is not None:
-                series_array = np.array(y_list)
-                for func in self.lag_transform:
-                    transform_lag.append(func(series_array, is_forecast=True).to_numpy()[-1])
-
-            inp = np.array(cons + exo_inp + inp_lag + transform_lag)
-
-            # State-weighted prediction
-            state_preds = np.array([np.dot(self.coeffs[j], inp) for j in range(self.N)])
+            state_preds = coeffs @ inp_buf
             self.forecast_ps[:, t] = state_preds
 
-            pred = np.sum(self.forecast_forward[:, t] * state_preds)
-            raw_forecasts.append(pred)
-            y_list.append(pred)
+            pred = float(np.dot(self.forecast_forward[:, t], state_preds))
+            raw_forecasts[t] = pred
+            y_buf[curr_len] = pred
 
         # ── Post-processing ───────────────────────────────────────────────────
-        forecasts = np.array(raw_forecasts)
+        forecasts = raw_forecasts
 
         # Add back removed trend
         if self.trend is not None:
@@ -697,7 +684,7 @@ class ms_arr:
                 self.forecast_ps[s] = undiff_ts(self.orig, self.forecast_ps[s], self.diff)
 
         # Non-negativity
-        forecasts = np.array([max(0, x) for x in forecasts])
+        forecasts = np.maximum(forecasts, 0.0)
 
         # Invert Box-Cox
         if self.box_cox:

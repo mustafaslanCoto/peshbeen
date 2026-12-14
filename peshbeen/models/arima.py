@@ -10,9 +10,6 @@ warnings.filterwarnings("ignore")
 
 import numpy as np
 import pandas as pd
-from scipy.signal import lfilter
-from scipy.optimize import minimize
-from scipy.stats import norm
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from sklearn.compose import ColumnTransformer
 
@@ -26,6 +23,7 @@ from peshbeen.transformations import (
 )
 from ..model_selection import SplitTimeSeries
 from ..statstools import lr_trend_model, forecast_trend
+import peshbeen._core as _core
 
 
 class arima:
@@ -477,163 +475,47 @@ class arima:
             self._X_diff = None
             X_diff = None
 
-        # 2. Parameter Vector Assembly & Concentrated Separable GLS Setup
-        # Full parameter order: [ar.L1..p, ma.L1..q, ar.S.L1..P, ma.S.L1..Q, (const), beta_1..k]
-        # By the Golub-Pereyra (1973) Separable Least Squares theorem, for any candidate ARMA
-        # polynomials (phi*(B), theta*(B)), the filtered innovations are strictly linear in
-        # gamma = [const, beta_1..k]. We therefore concentrate gamma out via closed-form GLS
-        # and run L-BFGS-B strictly over the low-dimensional (p + q + P + Q) ARMA parameter space.
+        # 2. Parameter Vector Assembly & Concentrated Separable GLS Setup (Rust-accelerated)
         self.param_names_ = []
-        bounds = []
-
         for i in range(1, self.p + 1):
             self.param_names_.append(f"ar.L{i}")
-            bounds.append((-0.99999, 0.99999))  # Stationarity bound: keep AR roots outside unit circle
-
         for j in range(1, self.q + 1):
             self.param_names_.append(f"ma.L{j}")
-            bounds.append((-0.999, 0.999))      # Invertibility bound: keep MA roots outside unit circle
-
         for i in range(1, self.P + 1):
             self.param_names_.append(f"ar.S.L{i*self.s}")
-            bounds.append((-0.99999, 0.99999))  # Seasonal AR stationarity bound
-
         for j in range(1, self.Q + 1):
             self.param_names_.append(f"ma.S.L{j*self.s}")
-            bounds.append((-0.999, 0.999))      # Seasonal MA invertibility bound
-
         if self.include_constant:
             self.param_names_.append("const")
-
         if n_exog > 0 and X_diff is not None:
             for name in self._exog_names:
                 self.param_names_.append(name)
 
-        n_ar_ma = self.p + self.q + self.P + self.Q
-        # Effective polynomial degrees after multiplying non-seasonal and seasonal lag polynomials:
-        # p* = p + P*s (max lag in phi*(B)), q* = q + Q*s (max lag in theta*(B))
-        p_star = self.p + self.P * self.s
-        q_star = self.q + self.Q * self.s
-        # Conditioning burn-in period: discard first max(p*, q*, 1) innovations where pre-sample values are 0
-        burn_in = max(p_star, q_star, 1)
+        w_c = np.ascontiguousarray(w, dtype=np.float64)
+        x_diff_c = np.ascontiguousarray(X_diff, dtype=np.float64) if (n_exog > 0 and X_diff is not None) else None
 
-        # Assemble linear design matrix Z = [(1), X_diff] and combined matrix WZ = [w, Z]
-        # so a single vectorized C call lfilter(ar_poly, ma_poly, WZ, axis=0) filters target and regressors together
-        z_cols = []
-        if self.include_constant:
-            z_cols.append(np.ones((len(w), 1), dtype=np.float64))
-        if n_exog > 0 and X_diff is not None:
-            z_cols.append(X_diff)
-        Z = np.hstack(z_cols) if len(z_cols) > 0 else None
-        WZ = np.column_stack([w, Z]) if Z is not None else None
+        res = _core.sarimax_fit(
+            w_c, x_diff_c,
+            int(self.p), int(self.q), int(self.P), int(self.Q), int(self.s),
+            bool(self.include_constant), int(self.maxiter), float(self.tol)
+        )
+        self._apply_rust_fit_result(res, n_exog, t0)
+        return self
 
-        def _solve_concentrated_gls(ar_poly: np.ndarray, ma_poly: np.ndarray):
-            """Filter [w, Z] via IIR transfer function phi*(B)/theta*(B) and solve closed-form GLS for gamma."""
-            if WZ is not None:
-                WZ_filt = lfilter(ar_poly, ma_poly, WZ, axis=0)[burn_in:]
-                w_eff = WZ_filt[:, 0]
-                Z_eff = WZ_filt[:, 1:]
-                try:
-                    gamma = np.linalg.solve(Z_eff.T @ Z_eff, Z_eff.T @ w_eff)
-                except np.linalg.LinAlgError:
-                    gamma = np.linalg.lstsq(Z_eff, w_eff, rcond=None)[0]
-                eps_eff = w_eff - Z_eff @ gamma
-                return gamma, eps_eff, Z_eff
-            else:
-                eps_eff = lfilter(ar_poly, ma_poly, w)[burn_in:]
-                return np.array([], dtype=np.float64), eps_eff, None
+    def _apply_rust_fit_result(self, res: dict, n_exog: int, t0: float) -> None:
+        self.params_ = res["params"]
+        self.residuals_ = res["residuals"]
+        self.intercept_ = float(res["intercept"])
+        self.beta_ = res["beta"] if n_exog > 0 else None
+        self.sigma2_ = float(res["sigma2"])
+        self.llf_ = float(res["llf"])
+        self.aic_ = float(res["aic"])
+        self.bic_ = float(res["bic"])
+        self.se_ = res["se"]
+        self.t_stats_ = res["t_stats"]
+        self.p_values_ = res["p_values"]
+        self.cov_params_ = res["cov_params"]
 
-        # 3. Concentrated Conditional Sum of Squares (CSS) Objective via Rational IIR Digital Filter
-        def _css_objective(arma_vec: np.ndarray) -> float:
-            # Enforce strict interior stationarity/invertibility bounds
-            for val, (b_low, b_high) in zip(arma_vec, bounds):
-                if val <= b_low or val >= b_high:
-                    return 1e12
-
-            ar_poly, ma_poly = self._expand_arma_polynomials(arma_vec)
-            _, valid_eps, _ = _solve_concentrated_gls(ar_poly, ma_poly)
-            return float(np.dot(valid_eps, valid_eps))
-
-        # 4. Quasi-Newton Optimization (L-BFGS-B over ARMA parameters only)
-        if n_ar_ma > 0:
-            opt_res = minimize(
-                fun=_css_objective,
-                x0=np.zeros(n_ar_ma, dtype=np.float64),
-                method="L-BFGS-B",
-                bounds=bounds,
-                options={"maxiter": self.maxiter, "ftol": self.tol},
-            )
-            arma_opt = opt_res.x
-        else:
-            arma_opt = np.array([], dtype=np.float64)
-
-        # Recover closed-form GLS estimates for [const, beta_1..k] at the optimal ARMA parameters
-        ar_poly, ma_poly = self._expand_arma_polynomials(arma_opt)
-        gamma_opt, _, Z_eff_opt = _solve_concentrated_gls(ar_poly, ma_poly)
-        self.params_ = np.concatenate([arma_opt, gamma_opt])
-
-        # 5. Extract Optimal Innovations, Variance, Log-Likelihood, and Information Criteria
-        ar_poly, ma_poly, self.intercept_, self.beta_ = self._expand_polynomials(self.params_)
-
-        if n_exog > 0 and self.beta_ is not None and X_diff is not None:
-            dist_opt = w - X_diff @ self.beta_ - self.intercept_
-        else:
-            dist_opt = w - self.intercept_
-
-        # Filter optimal disturbance series to obtain final 1-step-ahead innovations eps_t
-        self.residuals_ = lfilter(ar_poly, ma_poly, dist_opt)
-        eff_eps = self.residuals_[burn_in:]
-        n_eff = len(eff_eps) if len(eff_eps) > 0 else len(w)
-        n_obs = len(w)
-
-        # Conditional MLE innovation variance: sigma^2 = (1 / n_eff) * sum(eps_t^2)
-        self.sigma2_ = float(np.sum(eff_eps**2) / max(n_eff, 1))
-
-        # Concentrated Gaussian log-likelihood evaluated at the differenced sample size n_obs = len(w)
-        # so candidate models with different (p, q, P, Q) are compared on the exact same sample size
-        self.llf_ = float(-0.5 * n_obs * (np.log(2 * np.pi) + np.log(max(self.sigma2_, 1e-12)) + 1.0))
-        k_params = len(self.params_) + 1  # Number of estimated parameters plus error variance sigma^2
-        self.aic_ = float(2 * k_params - 2 * self.llf_)                   # AIC = 2k - 2*llf
-        self.bic_ = float(k_params * np.log(max(n_obs, 1)) - 2 * self.llf_)  # BIC = k*ln(n_obs) - 2*llf
-
-        # 6. Asymptotic Standard Errors & Inference via Hybrid Analytical/Gauss-Newton Jacobian
-        # Near the CSS optimum, the Hessian of (1/2)*sum(eps_t^2) is approximated by J'J,
-        # where J_{t, i} = d(eps_t) / d(theta_i). For ARMA parameters we use central differences;
-        # for linear parameters gamma = [const, beta], the exact analytical Jacobian is -Z_eff_opt.
-        k_est = len(self.params_)
-        if k_est > 0:
-            h_step = 1e-5
-            J = np.zeros((len(eff_eps), k_est), dtype=np.float64)
-            for i in range(n_ar_ma):
-                th_p = arma_opt.copy()
-                th_p[i] += h_step
-                th_m = arma_opt.copy()
-                th_m[i] -= h_step
-                ap_p, mp_p = self._expand_arma_polynomials(th_p)
-                ap_m, mp_m = self._expand_arma_polynomials(th_m)
-                ep_p = lfilter(ap_p, mp_p, dist_opt)[burn_in:]
-                ep_m = lfilter(ap_m, mp_m, dist_opt)[burn_in:]
-                J[:, i] = (ep_p - ep_m) / (2.0 * h_step)
-
-            if Z_eff_opt is not None and k_est > n_ar_ma:
-                J[:, n_ar_ma:] = -Z_eff_opt
-
-            # Asymptotic parameter covariance matrix: Cov(theta_hat) = sigma^2 * (J'J)^(-1)
-            cov_mat = self.sigma2_ * np.linalg.pinv(J.T @ J)
-            self.cov_params_ = cov_mat
-            # Standard errors SE_i = sqrt(Cov_{i,i}), z-statistics z_i = theta_i / SE_i, and two-sided normal p-values
-            self.se_ = np.sqrt(np.maximum(np.diag(cov_mat), 1e-12))
-            self.t_stats_ = self.params_ / self.se_
-            self.p_values_ = 2.0 * (1.0 - norm.cdf(np.abs(self.t_stats_)))
-        else:
-            self.se_ = np.array([], dtype=np.float64)
-            self.t_stats_ = np.array([], dtype=np.float64)
-            self.p_values_ = np.array([], dtype=np.float64)
-            self.cov_params_ = np.zeros((0, 0), dtype=np.float64)
-
-        # 7. Reconstruct In-Sample 1-Step-Ahead Fitted Values in Original Target Scale
-        # Because all lagged terms in (1 - B)^d (1 - B^s)^D y_t are known at time t-1, the 1-step-ahead
-        # innovation in differenced scale equals the 1-step-ahead error in level scale: eps_t = y_t - y_hat_{t|t-1}
         fit_len = len(self.residuals_)
         if not self.box_cox:
             fitted_valid = self.orig_target[-fit_len:] - self.residuals_
@@ -645,14 +527,12 @@ class arima:
             )
             self.in_samp_resids = self.orig_target[-fit_len:] - fitted_valid
 
-        # Pad leading NaNs for observations consumed by differencing / lag transforms so len(fitted_values) == len(orig_target)
         if fit_len < len(self.orig_target):
             self.fitted_values = np.concatenate([np.repeat(np.nan, len(self.orig_target) - fit_len), fitted_valid])
         else:
             self.fitted_values = fitted_valid
 
         self.fit_time_ = time.perf_counter() - t0
-        return self
 
     # ─────────────────────────────────────────────────────────────────────────
     # predict_in_sample
@@ -762,13 +642,16 @@ class arima:
             # Seed disturbance history u_t = w_t - X_{diff, t} * beta - c and innovation history eps_t
             dist_history = list(self._w_diff - (self._X_diff @ beta if self._X_diff is not None else 0.0) - intercept)
             eps_history = list(self.residuals_)
-            lags = self.y.tolist()
+            t_init = len(self.y)
+            y_buf = np.empty(t_init + H, dtype=np.float64)
+            y_buf[:t_init] = self.y
             predictions = []
 
             # State buffers for step-by-step differencing of X and inverse integration of y
             X_hist = list(self._raw_X) if self._raw_X is not None else []
             reg_recon = list(self._w_reg)
             y_recon = list(self._raw_y)
+            exog_arr = np.asarray(exog_prepared, dtype=np.float64) if exog_prepared is not None else None
 
             for h in range(H):
                 # 1. Forecast next ARMA disturbance u_hat_{T+h} (strictly zero-mean)
@@ -783,9 +666,14 @@ class arima:
                 eps_history.append(0.0)  # E[eps_{T+h} | F_T] = 0 for all future horizons
 
                 # 2. Evaluate dynamic lag transforms on the updated level trajectory and append to X_hist
-                series_array = np.array(lags)
-                transform_lag = [func(series_array, is_forecast=True).to_numpy()[-1] for func in self.lag_transform]
-                x_var = exog_prepared.iloc[h, :].tolist() if exog_prepared is not None else []
+                curr_len = t_init + h
+                hist_view = y_buf[:curr_len]
+                transform_lag = [
+                    func.last_value(hist_view, is_forecast=True) if hasattr(func, "last_value")
+                    else float(np.asarray(func(hist_view, is_forecast=True))[-1])
+                    for func in self.lag_transform
+                ]
+                x_var = exog_arr[h].tolist() if exog_arr is not None else []
                 inp = np.array(x_var + transform_lag, dtype=np.float64)
                 X_hist.append(inp)
 
@@ -828,7 +716,7 @@ class arima:
                     pred_y = val_y
 
                 predictions.append(pred_y)
-                lags.append(pred_y)
+                y_buf[curr_len] = pred_y
 
             forecasts = np.array(predictions, dtype=np.float64)
         else:
@@ -859,24 +747,20 @@ class arima:
             ar_coeffs = -ar_poly[1:] if p_star > 0 else np.array([], dtype=np.float64)
             ma_coeffs = ma_poly[1:] if q_star > 0 else np.array([], dtype=np.float64)
 
-            # 2. Roll forward the H-step ARMA disturbance recursion:
-            #    u_hat_{T+h} = c + sum_{i=1}^{p*} phi*_i u_hat_{T+h-i} + sum_{j=1}^{q*} theta*_j eps_hat_{T+h-j}
-            dist_history = list(self._w_diff - (self._X_diff @ beta if self._X_diff is not None else 0.0) - intercept)
-            eps_history = list(self.residuals_)
-            dist_forecasts = []
-
-            for h in range(H):
-                u_hat = 0.0
-                for i in range(p_star):
-                    u_hat += ar_coeffs[i] * dist_history[-(i + 1)]
-                for j in range(q_star):
-                    if (j + 1) <= len(eps_history):
-                        u_hat += ma_coeffs[j] * eps_history[-(j + 1)]
-                dist_forecasts.append(u_hat + intercept)
-                dist_history.append(u_hat)
-                eps_history.append(0.0)  # Future shocks are 0 in conditional expectation; MA terms die out after q* steps
-
-            dist_pred = np.array(dist_forecasts, dtype=np.float64)
+            # 2. Roll forward the H-step ARMA disturbance recursion in Rust
+            dist_history = np.ascontiguousarray(
+                self._w_diff - (self._X_diff @ beta if self._X_diff is not None else 0.0) - intercept,
+                dtype=np.float64,
+            )
+            eps_history = np.ascontiguousarray(self.residuals_, dtype=np.float64)
+            dist_pred = _core.sarimax_forecast_disturbance(
+                dist_history,
+                eps_history,
+                np.ascontiguousarray(ar_coeffs, dtype=np.float64),
+                np.ascontiguousarray(ma_coeffs, dtype=np.float64),
+                float(intercept),
+                int(H),
+            )
 
             # 3. Add differenced exogenous contribution: w_hat_{T+h} = u_hat_{T+h} + X_{diff, T+h} * beta
             #    Concatenate historical _raw_X with X_future before differencing so boundary lags at T+1..T+s are exact

@@ -406,32 +406,60 @@ class ml_direct_forecaster:
             trend_forecast = trend_forecast[indices]
 
         # ── Direct forecast: one model call per horizon ───────────────────────
-        predictions = []
-
-        for h in self.H:
-            inp = last_features.copy()
-            if self.future_exog_enc is not None:
-                # Merge exog features for this step if provided
-                if exog is None:
-                    raise ValueError(
-                        "future_exog_cols were specified but no exog DataFrame was passed to forecast(). "
-                        "Please provide a DataFrame with future values for: "
-                        f"{self.future_exogs}")
-                exog_row = exog.iloc[h - 1:h]  # get the row for horizon h (0-indexed) feature values
-                inp.loc[:, self.future_exog_enc] = exog_row[self.future_exog_enc].values
-
-            if (self.model_name in ['LGBMRegressor', 'CatBoostRegressor']) and self.cat_encoder is None:
-                for c in inp.columns:
+        predictions = np.empty(len(self.H), dtype=np.float64)
+        is_native_cat = (self.model_name in ['LGBMRegressor', 'CatBoostRegressor']) and self.cat_encoder is None
+        if is_native_cat:
+            for c in last_features.columns:
+                if c in (self.cat_variables or []):
+                    last_features = last_features.copy()
+                    last_features[c] = last_features[c].astype(int).astype('category')
+                else:
+                    last_features = last_features.copy()
+                    last_features[c] = last_features[c].astype('float64')
+            if exog is not None and self.future_exog_enc is not None:
+                for c in self.future_exog_enc:
                     if c in (self.cat_variables or []):
-                        inp[c] = inp[c].astype(int).astype('category')
+                        exog[c] = exog[c].astype(int).astype('category')
                     else:
-                        inp[c] = inp[c].astype('float64')
+                        exog[c] = exog[c].astype('float64')
 
-            pred = self.direct_models[h].predict(inp)[0]
-            predictions.append(pred)
+        if self.future_exog_enc is not None and exog is None:
+            raise ValueError(
+                "future_exog_cols were specified but no exog DataFrame was passed to forecast(). "
+                "Please provide a DataFrame with future values."
+            )
+
+        if not is_native_cat:
+            base_row = last_features.to_numpy(dtype=np.float64).copy()
+            exog_idx = [self.X.columns.get_loc(c) for c in self.future_exog_enc] if self.future_exog_enc is not None else []
+            exog_mat = exog[self.future_exog_enc].to_numpy(dtype=np.float64) if self.future_exog_enc is not None else None
+            cols = list(self.X.columns)
+            use_ndarray = True
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                for idx_h, h in enumerate(self.H):
+                    inp_arr = base_row.copy()
+                    if exog_mat is not None:
+                        inp_arr[0, exog_idx] = exog_mat[h - 1]
+                    if use_ndarray:
+                        try:
+                            pred = float(self.direct_models[h].predict(inp_arr)[0])
+                        except (ValueError, KeyError, TypeError):
+                            use_ndarray = False
+                            pred = float(self.direct_models[h].predict(pd.DataFrame(inp_arr, columns=cols))[0])
+                    else:
+                        pred = float(self.direct_models[h].predict(pd.DataFrame(inp_arr, columns=cols))[0])
+                    predictions[idx_h] = pred
+        else:
+            for idx_h, h in enumerate(self.H):
+                inp = last_features.copy()
+                if self.future_exog_enc is not None:
+                    exog_row = exog.iloc[h - 1:h]
+                    inp.loc[:, self.future_exog_enc] = exog_row[self.future_exog_enc].values
+                predictions[idx_h] = float(self.direct_models[h].predict(inp)[0])
 
         # ── Post-processing (same order as ml_forecaster) ─────────────────────
-        forecasts = np.array(predictions)
+        forecasts = predictions
 
         if self.trend is not None:
             forecasts = forecasts + trend_forecast

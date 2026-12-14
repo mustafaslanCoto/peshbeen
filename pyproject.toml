@@ -1,23 +1,26 @@
 [build-system]
-requires = ["setuptools>=64"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
-name = "peshbeen"
+name="peshbeen"
 dynamic = ["version"]
 description = ""
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python=">=3.10"
 license = "Apache-2.0"
 authors = [{ name = "Mustafa Aslan", email = "mustafaslan63@gmail.com" }]
 keywords = ["nbdev"]
 classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 
 dependencies = [
@@ -30,6 +33,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "maturin>=1.7,<2.0",
+    "pytest",
     "nbdev<3",
     "execnb>=0.1.7,<0.2.0",
     "fastcore<2",
@@ -49,11 +54,12 @@ Documentation = "https://mustafaslanCoto.github.io/peshbeen/"
 [project.entry-points.nbdev]
 peshbeen = "peshbeen._modidx:d"
 
-[tool.setuptools.dynamic]
-version = { attr = "peshbeen.__version__" }
-
-[tool.setuptools.packages.find]
-include = ["peshbeen", "peshbeen.*"]
+[tool.maturin]
+manifest-path = "Cargo.toml"
+python-source = "."
+module-name = "peshbeen._core"
+features = ["pyo3/extension-module"]
+include = ["peshbeen/data/*"]
 
 [tool.nbdev]
 repo = "peshbeen"

@@ -409,10 +409,10 @@ class glm:
         if exog is not None:
             exog = self.data_prep(exog)
 
-        cons = [1] if self.cons else []
-
-        # Rolling lag history
-        lags = self.y.tolist()
+        # Rolling lag history (preallocated buffer)
+        t_init = len(self.y)
+        y_buf = np.empty(t_init + H, dtype=np.float64)
+        y_buf[:t_init] = self.y
 
         # ── Pre-compute trend forecasts ───────────────────────────────────────
         if self.trend is not None:
@@ -425,34 +425,41 @@ class glm:
                 trend_forecast = np.array(self.ets_model_fit.forecast(H))
 
         # ── Recursive forecast loop ───────────────────────────────────────────
-        predictions = []
+        predictions = np.empty(H, dtype=np.float64)
+        has_cons = bool(self.cons)
+        exog_arr = np.asarray(exog, dtype=np.float64) if exog is not None else None
+        n_exo = exog_arr.shape[1] if exog_arr is not None else 0
+        n_lag = len(self.n_lag) if self.n_lag is not None else 0
+        n_tf = len(self.lag_transform) if self.lag_transform is not None else 0
+        row_buf = np.empty((1, (1 if has_cons else 0) + n_exo + n_lag + n_tf), dtype=np.float64)
+        if has_cons:
+            row_buf[0, 0] = 1.0
+        off_exo = 1 if has_cons else 0
+        off_lag = off_exo + n_exo
+        off_tf = off_lag + n_lag
+        params = self.result.params
 
         for i in range(H):
-            # Exogenous features for step i
-            x_var = exog.iloc[i, :].tolist() if exog is not None else []
+            curr_len = t_init + i
+            if exog_arr is not None:
+                row_buf[0, off_exo:off_lag] = exog_arr[i]
+            if n_lag > 0:
+                for idx_l, lag in enumerate(self.n_lag):
+                    row_buf[0, off_lag + idx_l] = y_buf[curr_len - lag]
+            if n_tf > 0:
+                hist_view = y_buf[:curr_len]
+                for idx_tf, func in enumerate(self.lag_transform):
+                    if hasattr(func, "last_value"):
+                        row_buf[0, off_tf + idx_tf] = func.last_value(hist_view, is_forecast=True)
+                    else:
+                        row_buf[0, off_tf + idx_tf] = float(np.asarray(func(hist_view, is_forecast=True))[-1])
 
-            # Lag features
-            inp_lag = []
-            if self.n_lag is not None:
-                inp_lag.extend([lags[-lag] for lag in self.n_lag])
-
-            # Lag-transform features
-            transform_lag = []
-            if self.lag_transform is not None:
-                series_array = np.array(lags)
-                for func in self.lag_transform:
-                    transform_lag.append(func(series_array, is_forecast=True).to_numpy()[-1])
-
-            
-            inp = cons + x_var + inp_lag + transform_lag
-            df_inp = pd.DataFrame(np.array(inp).reshape(1, -1), columns=self.X.columns)
-
-            pred = self.model.predict(params=self.result.params, exog=df_inp)[0]
-            lags.append(pred)
-            predictions.append(pred)
+            pred = float(self.model.predict(params=params, exog=row_buf)[0])
+            y_buf[curr_len] = pred
+            predictions[i] = pred
 
         # ── Post-processing ───────────────────────────────────────────────────
-        forecasts = np.array(predictions)
+        forecasts = predictions
 
         # Add back removed trend
         if self.trend is not None:
@@ -468,7 +475,7 @@ class glm:
             forecasts = undiff_ts(self.orig, forecasts, self.difference)
 
         # Non-negativity
-        forecasts = np.array([max(0, x) for x in forecasts])
+        forecasts = np.maximum(forecasts, 0.0)
 
         # Invert Box-Cox
         if self.box_cox:

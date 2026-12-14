@@ -16,6 +16,7 @@ from statsmodels.tsa.stattools import kpss, adfuller
 from ..transformations import box_cox_transform
 from ..model_selection import SplitTimeSeries
 from .arima import arima
+import peshbeen._core as _core
 
 
 #| export
@@ -610,64 +611,197 @@ class auto_arima:
         evaluated: Dict[Tuple[int, int, int, int, int, int, bool], Tuple[float, Optional[arima]]] = {}
         records: List[Dict[str, Any]] = []
 
+        # Precompute data_prep and differenced arrays once when lag_transform is None
+        batch_ctx = None
+        if self.lag_transform is None:
+            t_prep0 = time.perf_counter()
+            tmpl = arima(
+                target_col=self.target_col,
+                order=(0, d, 0),
+                seasonal_order=(0, D, 0) if s > 1 else (0, 0, 0),
+                seasonal_length=s if s > 1 else None,
+                lag_transform=None,
+                trend=self.trend,
+                pol_degree=self.pol_degree,
+                ets_params=self.ets_params,
+                change_points=self.change_points,
+                box_cox=self.box_cox,
+                box_cox_biasadj=self.box_cox_biasadj,
+                cat_variables=self.cat_variables,
+                categorical_encoder=self.categorical_encoder,
+                target_encode=self.target_encode,
+                include_constant=False,
+                maxiter=self.maxiter,
+                tol=self.tol,
+            )
+            model_df = tmpl.data_prep(df)
+            X_df = model_df.drop(columns=[self.target_col])
+            tmpl.feature_names_in_ = list(X_df.columns)
+            tmpl.X = X_df.to_numpy(dtype=np.float64) if X_df.shape[1] > 0 else None
+            tmpl.y = model_df[self.target_col].to_numpy(dtype=np.float64)
+            tmpl._raw_y = tmpl.y
+            tmpl._raw_X = tmpl.X
+            tmpl._exog_names = tmpl.feature_names_in_ if tmpl.X is not None else []
+            tmpl._last_index = df.index[-1]
+            tmpl._index_freq = getattr(df.index, "freq", None)
+            tmpl._w_reg, tmpl._w_diff = tmpl._difference_array(tmpl._raw_y, is_2d=False)
+            n_exog_ctx = len(tmpl._exog_names)
+            if n_exog_ctx > 0 and tmpl._raw_X is not None:
+                tmpl._X_reg, tmpl._X_diff = tmpl._difference_array(tmpl._raw_X, is_2d=True)
+            else:
+                tmpl._X_reg = None
+                tmpl._X_diff = None
+            w_c = np.ascontiguousarray(tmpl._w_diff, dtype=np.float64)
+            x_diff_c = np.ascontiguousarray(tmpl._X_diff, dtype=np.float64) if (n_exog_ctx > 0 and tmpl._X_diff is not None) else None
+            batch_ctx = (tmpl, w_c, x_diff_c, n_exog_ctx, time.perf_counter() - t_prep0)
+
+        def _is_valid_cand(p: int, d_v: int, q: int, P: int, D_v: int, Q: int, inc_c: bool) -> bool:
+            if not (0 <= p <= self.max_p and 0 <= q <= self.max_q):
+                return False
+            if self.s > 1:
+                if not (0 <= P <= self.max_P and 0 <= Q <= self.max_Q and 0 <= D_v <= self.max_D):
+                    return False
+            else:
+                if P != 0 or Q != 0 or D_v != 0:
+                    return False
+            if self.max_order is not None and (p + q + P + Q > self.max_order):
+                return False
+            return True
+
+        def _hydrate_arima(cand_tuple, res_dict) -> arima:
+            p_v, d_v, q_v, P_v, D_v, Q_v, inc_c = cand_tuple
+            tmpl, _, _, n_exog_ctx, prep_t = batch_ctx
+            mod = copy.deepcopy(tmpl)
+            mod.order = (p_v, d_v, q_v)
+            mod.p, mod.d, mod.q = p_v, d_v, q_v
+            mod.P, mod.D, mod.Q = (P_v, D_v, Q_v) if s > 1 else (0, 0, 0)
+            mod.seasonal_order = (mod.P, mod.D, mod.Q)
+            mod.seasonal_length = s if s > 1 else None
+            mod.s = s if s > 1 else 0
+            mod.include_constant = inc_c
+            mod.param_names_ = (
+                [f"ar.L{i}" for i in range(1, mod.p + 1)]
+                + [f"ma.L{j}" for j in range(1, mod.q + 1)]
+                + [f"ar.S.L{i * mod.s}" for i in range(1, mod.P + 1)]
+                + [f"ma.S.L{j * mod.s}" for j in range(1, mod.Q + 1)]
+                + (["const"] if inc_c else [])
+                + (list(mod._exog_names) if n_exog_ctx > 0 else [])
+            )
+            mod._apply_rust_fit_result(res_dict, n_exog_ctx, time.perf_counter() - prep_t)
+            return mod
+
+        def _eval_batch(cands: List[Tuple[int, int, int, int, int, int, bool]]):
+            # Deduplicate while preserving order
+            to_run = []
+            for c in cands:
+                if c in evaluated or any(x == c for x in to_run):
+                    continue
+                if not _is_valid_cand(*c):
+                    evaluated[c] = (np.inf, None)
+                    continue
+                to_run.append(c)
+
+            if not to_run:
+                return []
+
+            if batch_ctx is None:
+                out = []
+                for c in to_run:
+                    sc, mod = self._eval_model(df, *c, evaluated, records)
+                    out.append((c, sc, mod))
+                return out
+
+            _, w_c, x_diff_c, _, _ = batch_ctx
+            specs = [(c[0], c[2], c[3], c[5], c[6]) for c in to_run]
+            t_batch0 = time.perf_counter()
+            res_list = _core.sarimax_batch_fit(
+                w_c, x_diff_c, specs, int(s if s > 1 else 0), int(self.maxiter), float(self.tol)
+            )
+            per_cand_time = (time.perf_counter() - t_batch0) / max(len(to_run), 1)
+            out = []
+            for c, res_d in zip(to_run, res_list):
+                p_v, d_v, q_v, P_v, D_v, Q_v, inc_c = c
+                ok = res_d["ok"]
+                if ok:
+                    if self.criterion == "aicc":
+                        val = float(res_d["aicc"])
+                    elif self.criterion == "aic":
+                        val = float(res_d["aic"])
+                    elif self.criterion == "bic":
+                        val = float(res_d["bic"])
+                    else:
+                        val = float(res_d["aicc"])
+                    if np.isfinite(val) and val > -1e15:
+                        score = val
+                        stored = res_d
+                    else:
+                        score = np.inf
+                        stored = None
+                else:
+                    score = np.inf
+                    stored = None
+                evaluated[c] = (score, stored)
+                records.append({
+                    "p": p_v, "d": d_v, "q": q_v,
+                    "P": P_v, "D": D_v, "Q": Q_v,
+                    "s": self.s, "constant": inc_c, "criterion": self.criterion,
+                    "score": score,
+                    "aic": float(res_d["aic"]) if stored is not None else np.nan,
+                    "aicc": float(res_d["aicc"]) if stored is not None else np.nan,
+                    "bic": float(res_d["bic"]) if stored is not None else np.nan,
+                    "fit_time": per_cand_time,
+                })
+                if self.trace:
+                    seas_repr = f"({P_v},{D_v},{Q_v})[{self.s}]" if self.s > 1 else ""
+                    c_str = f"constant={inc_c}"
+                    score_str = f"{score:.3f}" if score < np.inf else "inf/failed"
+                    print(f"Model ARIMA({p_v},{d_v},{q_v}){seas_repr} {c_str:<16} : {self.criterion.upper()} = {score_str}")
+                out.append((c, score, stored))
+            return out
+
+        best_res_obj = None
+
         # ── Step 2: Stepwise Search (Hyndman-Khandakar) ───────────────────────
         if self.stepwise:
-            # Stage 2(a): Initial models
-            # 1. ARIMA(0, d, 0)
-            # 2. ARIMA(2, d, 2)
-            # 3. ARIMA(1, d, 0)
-            # 4. ARIMA(0, d, 1)
-            # Constant included unless d + start_D >= 2.
-            # If d + start_D <= 1, additional ARIMA(0, d, 0) without constant.
-
             init_candidates: List[Tuple[int, int, int, int, int, int, bool]] = []
             cand_p2 = min(self.start_p, self.max_p)
             cand_q2 = min(self.start_q, self.max_q)
             cand_P = min(self.start_P, self.max_P) if s > 1 else 0
             cand_Q = min(self.start_Q, self.max_Q) if s > 1 else 0
 
-            # Default constant flag
             if self.with_intercept is not None:
                 default_c = bool(self.with_intercept)
             else:
                 default_c = bool((d + start_D) < 2)
 
-            # Core 4 models
             init_candidates.append((0, d, 0, 0, start_D, 0, default_c))
             init_candidates.append((cand_p2, d, cand_q2, cand_P, start_D, cand_Q, default_c))
             init_candidates.append((min(1, self.max_p), d, 0, cand_P, start_D, 0, default_c))
             init_candidates.append((0, d, min(1, self.max_q), 0, start_D, cand_Q, default_c))
 
-            # Additional model without constant if d + start_D <= 1 and with_intercept is None
             if self.with_intercept is None and (d + start_D <= 1) and default_c:
                 init_candidates.append((0, d, 0, 0, start_D, 0, False))
 
-            # Fit all initial models
             best_score = np.inf
             best_cand: Optional[Tuple[int, int, int, int, int, int, bool]] = None
-            best_model: Optional[arima] = None
 
-            for p_c, d_c, q_c, P_c, D_c, Q_c, c_c in init_candidates:
-                sc, mod = self._eval_model(df, p_c, d_c, q_c, P_c, D_c, Q_c, c_c, evaluated, records)
+            for c, sc, robj in _eval_batch(init_candidates):
                 if sc < best_score:
                     best_score = sc
-                    best_cand = (p_c, d_c, q_c, P_c, D_c, Q_c, c_c)
-                    best_model = mod
+                    best_cand = c
+                    best_res_obj = robj
 
-            # If none of initial models succeeded, fallback to (0, d, 0, 0, 0, 0, False)
             if best_cand is None:
                 best_cand = (0, d, 0, 0, start_D, 0, False)
-                best_score, best_model = self._eval_model(df, 0, d, 0, 0, start_D, 0, False, evaluated, records)
+                res_fb = _eval_batch([best_cand])
+                if res_fb:
+                    best_cand, best_score, best_res_obj = res_fb[0]
 
-            # Stage 2(c): Stepwise neighborhood search
             current_cand = best_cand
             while True:
                 curr_p, curr_d, curr_q, curr_P, curr_D, curr_Q, curr_c = current_cand
-
-                # Generate neighborhood variations
                 variations = set()
 
-                # p and q variations (+-1)
                 for dp, dq in [
                     (1, 0), (-1, 0), (0, 1), (0, -1),
                     (1, 1), (1, -1), (-1, 1), (-1, -1)
@@ -677,7 +811,6 @@ class auto_arima:
                     if 0 <= np_p <= self.max_p and 0 <= nq_q <= self.max_q:
                         variations.add((np_p, curr_d, nq_q, curr_P, curr_D, curr_Q, curr_c))
 
-                # Seasonal P and Q variations (+-1) if s > 1
                 if s > 1:
                     for dP, dQ in [
                         (1, 0), (-1, 0), (0, 1), (0, -1),
@@ -688,32 +821,26 @@ class auto_arima:
                         if 0 <= nP_P <= self.max_P and 0 <= nQ_Q <= self.max_Q:
                             variations.add((curr_p, curr_d, curr_q, nP_P, curr_D, nQ_Q, curr_c))
 
-                # Include / exclude constant variation
                 if self.with_intercept is None:
                     toggle_c = not curr_c
-                    # Exclude constant if d + D >= 2 unless user explicitly allows
                     if not (toggle_c and (curr_d + curr_D >= 2)):
                         variations.add((curr_p, curr_d, curr_q, curr_P, curr_D, curr_Q, toggle_c))
 
-                # Remove already evaluated
                 unevaluated = [v for v in variations if v not in evaluated]
                 if not unevaluated:
                     break
 
-                # Evaluate all neighbors
                 improved = False
-                for cand_v in unevaluated:
-                    sc, mod = self._eval_model(df, *cand_v, evaluated, records)
+                for cand_v, sc, robj in _eval_batch(unevaluated):
                     if sc < best_score:
                         best_score = sc
                         best_cand = cand_v
-                        best_model = mod
+                        best_res_obj = robj
                         improved = True
 
                 if improved:
                     current_cand = best_cand
                 else:
-                    # No neighbor improved the score: Stepwise traversal converged
                     break
 
         # ── Step 3: Exhaustive Grid Search (stepwise=False) ───────────────────
@@ -723,38 +850,41 @@ class auto_arima:
             P_range = list(range(0, self.max_P + 1)) if s > 1 else [0]
             Q_range = list(range(0, self.max_Q + 1)) if s > 1 else [0]
 
-            best_score = np.inf
-            best_cand = None
-            best_model = None
-
+            all_cands = []
             for p_val in p_range:
                 for q_val in q_range:
                     for D_val in D_space:
                         for P_val in P_range:
                             for Q_val in Q_range:
-                                # Determine constant candidates
                                 if self.with_intercept is not None:
                                     c_candidates = [bool(self.with_intercept)]
                                 else:
-                                    if d + D_val < 2:
-                                        c_candidates = [True, False]
-                                    else:
-                                        c_candidates = [False]
-
+                                    c_candidates = [True, False] if (d + D_val < 2) else [False]
                                 for c_val in c_candidates:
-                                    sc, mod = self._eval_model(
-                                        df, p_val, d, q_val, P_val, D_val, Q_val, c_val, evaluated, records
-                                    )
-                                    if sc < best_score:
-                                        best_score = sc
-                                        best_cand = (p_val, d, q_val, P_val, D_val, Q_val, c_val)
-                                        best_model = mod
+                                    all_cands.append((p_val, d, q_val, P_val, D_val, Q_val, c_val))
+
+            best_score = np.inf
+            best_cand = None
+            for c, sc, robj in _eval_batch(all_cands):
+                if sc < best_score:
+                    best_score = sc
+                    best_cand = c
+                    best_res_obj = robj
 
         # Fallback if every model failed
-        if best_model is None:
-            # Fit minimal baseline (0, d, 0)
+        if best_res_obj is None:
             best_cand = (0, d, 0, 0, start_D, 0, False)
-            best_score, best_model = self._eval_model(df, 0, d, 0, 0, start_D, 0, False, evaluated, records)
+            if best_cand in evaluated and evaluated[best_cand][1] is not None:
+                best_score, best_res_obj = evaluated[best_cand]
+            else:
+                res_fb = _eval_batch([best_cand])
+                if res_fb:
+                    best_cand, best_score, best_res_obj = res_fb[0]
+
+        if best_res_obj is not None:
+            best_model = _hydrate_arima(best_cand, best_res_obj) if batch_ctx is not None else best_res_obj
+        else:
+            best_model = None
 
         self.total_search_time_ = time.time() - start_time
         self.n_models_evaluated_ = len(evaluated)
@@ -1138,10 +1268,6 @@ class auto_arima:
     def copy(self) -> "auto_arima":
         """Return deep copy of auto_arima instance."""
         return copy.deepcopy(self)
-
-
-# %% auto #0
-__all__ = ["auto_arima", "check_stationarity_d"]
 
 
 # %% auto #0
