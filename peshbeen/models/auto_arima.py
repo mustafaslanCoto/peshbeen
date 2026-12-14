@@ -15,6 +15,7 @@ from statsmodels.tsa.stattools import kpss, adfuller
 
 from ..transformations import box_cox_transform
 from ..model_selection import SplitTimeSeries
+from ..helpers import _run_parallel, _prefer_threads_for_model, _resolve_n_jobs
 from .arima import arima
 import peshbeen._core as _core
 
@@ -1119,7 +1120,8 @@ class auto_arima:
         metrics: List[Callable],
         step_size: int = 1,
         h_split_point: Optional[int] = None,
-        refit_selection: bool = False
+        refit_selection: bool = False,
+        n_jobs: int = 1,
     ) -> pd.DataFrame:
         """
         Run time-series cross-validation adhering to the peshbeen model validation contract.
@@ -1141,89 +1143,159 @@ class auto_arima:
         refit_selection : bool, default False
             If True, re-runs full auto_arima model selection on each training split.
             If False (default), selects the best order once on initial split and refits that order on subsequent folds.
+        n_jobs : int, default 1
+            Number of parallel workers across CV folds (``-1`` uses all CPUs).
+            When ``refit_selection=False``, fold 0 runs first to select the ARIMA
+            order and the remaining folds refit in parallel on threads.
 
         Returns
         -------
         pd.DataFrame
             Fold-by-fold predictions and errors. Aggregated scores are stored in `self.cv_summary`.
         """
-        cv_df_ = pd.DataFrame()
         tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
+        splits = list(tscv.split(df))
         metrics_dict = {m.__name__: [] for m in metrics}
         if h_split_point is not None:
             metrics_dict1 = {m.__name__: [] for m in metrics}
             metrics_dict2 = {m.__name__: [] for m in metrics}
 
-        selected_order = None
-        selected_seas_order = None
-        selected_c = None
-
-        for idx, (train_index, test_index) in enumerate(tscv.split(df)):
-            train, test = df.iloc[train_index], df.iloc[test_index]
-            x_test = test.drop(columns=[self.target_col])
+        def _score_fold(idx, train, test, bb_forecast):
             y_test = np.array(test[self.target_col])
-
-            if refit_selection or selected_order is None:
-                self.fit(train)
-                selected_order = self.order_
-                selected_seas_order = self.seasonal_order_
-                selected_c = self.include_constant_
-            else:
-                # Refit pre-selected best model structure on expanding train window
-                mod = arima(
-                    target_col=self.target_col,
-                    order=selected_order,
-                    seasonal_order=selected_seas_order,
-                    seasonal_length=self.s if self.s > 1 else None,
-                    lag_transform=self.lag_transform,
-                    trend=self.trend,
-                    pol_degree=self.pol_degree,
-                    ets_params=self.ets_params,
-                    change_points=self.change_points,
-                    box_cox=self.box_cox,
-                    box_cox_biasadj=self.box_cox_biasadj,
-                    cat_variables=self.cat_variables,
-                    categorical_encoder=self.categorical_encoder,
-                    target_encode=self.target_encode,
-                    include_constant=selected_c,
-                    maxiter=self.maxiter,
-                    tol=self.tol
-                )
-                mod.fit(train)
-                self.best_model_ = mod
-
-            exog_t = x_test if x_test.shape[1] > 0 else None
-            bb_forecast = self.forecast(test_size, exog_t)
-
-            for m in metrics:
-                if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]:
-                    eval_val = m(y_test, bb_forecast, train[self.target_col])
-                else:
-                    eval_val = m(y_test, bb_forecast)
-                metrics_dict[m.__name__].append(eval_val)
-
+            m_vals = [
+                m(y_test, bb_forecast, train[self.target_col])
+                if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]
+                else m(y_test, bb_forecast)
+                for m in metrics
+            ]
+            m1_vals, m2_vals = [], []
             if h_split_point is not None and isinstance(h_split_point, int):
                 y_test_1, y_test_2 = y_test[:h_split_point], y_test[h_split_point:]
                 bb_forecast_1, bb_forecast_2 = bb_forecast[:h_split_point], bb_forecast[h_split_point:]
                 for m in metrics:
                     if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]:
-                        eval_val1 = m(y_test_1, bb_forecast_1, np.array(train[self.target_col]))
-                        eval_val2 = m(y_test_2, bb_forecast_2, np.array(train[self.target_col]))
+                        m1_vals.append(m(y_test_1, bb_forecast_1, np.array(train[self.target_col])))
+                        m2_vals.append(m(y_test_2, bb_forecast_2, np.array(train[self.target_col])))
                     else:
-                        eval_val1 = m(y_test_1, bb_forecast_1)
-                        eval_val2 = m(y_test_2, bb_forecast_2)
-                    metrics_dict1[m.__name__].append(eval_val1)
-                    metrics_dict2[m.__name__].append(eval_val2)
-
-            split_results = {
+                        m1_vals.append(m(y_test_1, bb_forecast_1))
+                        m2_vals.append(m(y_test_2, bb_forecast_2))
+            split_df = pd.DataFrame({
                 "cutoff": np.repeat(train.index[-1], len(test)),
                 "fold_index": test.index,
                 "horizon": np.arange(1, len(test) + 1),
                 "split": np.repeat(f"fold_{idx+1}", len(test)),
                 "y_true": y_test,
                 "y_pred": bb_forecast,
-            }
-            cv_df_ = pd.concat([cv_df_, pd.DataFrame(split_results)], ignore_index=True)
+            })
+            return m_vals, m1_vals, m2_vals, split_df
+
+        def _build_fixed_arima(sel_order, sel_seas_order, sel_c):
+            return arima(
+                target_col=self.target_col,
+                order=sel_order,
+                seasonal_order=sel_seas_order,
+                seasonal_length=self.s if self.s > 1 else None,
+                lag_transform=self.lag_transform,
+                trend=self.trend,
+                pol_degree=self.pol_degree,
+                ets_params=self.ets_params,
+                change_points=self.change_points,
+                box_cox=self.box_cox,
+                box_cox_biasadj=self.box_cox_biasadj,
+                cat_variables=self.cat_variables,
+                categorical_encoder=self.categorical_encoder,
+                target_encode=self.target_encode,
+                include_constant=sel_c,
+                maxiter=self.maxiter,
+                tol=self.tol,
+            )
+
+        selected_order = None
+        selected_seas_order = None
+        selected_c = None
+        fold_outputs = []
+
+        if _resolve_n_jobs(n_jobs) <= 1 or len(splits) <= 1:
+            for idx, (train_index, test_index) in enumerate(splits):
+                train, test = df.iloc[train_index], df.iloc[test_index]
+                x_test = test.drop(columns=[self.target_col])
+                if refit_selection or selected_order is None:
+                    self.fit(train)
+                    selected_order = self.order_
+                    selected_seas_order = self.seasonal_order_
+                    selected_c = self.include_constant_
+                else:
+                    mod = _build_fixed_arima(selected_order, selected_seas_order, selected_c)
+                    mod.fit(train)
+                    self.best_model_ = mod
+                exog_t = x_test if x_test.shape[1] > 0 else None
+                bb_forecast = self.forecast(test_size, exog_t)
+                fold_outputs.append(_score_fold(idx, train, test, bb_forecast))
+        else:
+            prefer = "threads" if _prefer_threads_for_model(self) else "processes"
+            if refit_selection:
+                template = copy.deepcopy(self)
+
+                def _run_full_fold(item):
+                    idx, train_index, test_index = item
+                    train, test = df.iloc[train_index], df.iloc[test_index]
+                    x_test = test.drop(columns=[self.target_col])
+                    exog_t = x_test if x_test.shape[1] > 0 else None
+                    fm = copy.deepcopy(template)
+                    fm.fit(train)
+                    bb_fc = fm.forecast(test_size, exog_t)
+                    return (*_score_fold(idx, train, test, bb_fc), fm)
+
+                res_list = _run_parallel(
+                    _run_full_fold,
+                    [(idx, tr_i, te_i) for idx, (tr_i, te_i) in enumerate(splits)],
+                    n_jobs=n_jobs,
+                    prefer=prefer,
+                )
+                fold_outputs = [r[:4] for r in res_list]
+                self.__dict__.update(res_list[-1][4].__dict__)
+            else:
+                # Fold 0 determines the selected ARIMA structure; remaining folds refit it in parallel
+                tr0, te0 = splits[0]
+                train0, test0 = df.iloc[tr0], df.iloc[te0]
+                self.fit(train0)
+                selected_order = self.order_
+                selected_seas_order = self.seasonal_order_
+                selected_c = self.include_constant_
+                x_test0 = test0.drop(columns=[self.target_col])
+                fc0 = self.forecast(test_size, x_test0 if x_test0.shape[1] > 0 else None)
+                fold_outputs.append(_score_fold(0, train0, test0, fc0))
+
+                def _run_fixed_fold(item):
+                    idx, train_index, test_index = item
+                    train, test = df.iloc[train_index], df.iloc[test_index]
+                    x_test = test.drop(columns=[self.target_col])
+                    exog_t = x_test if x_test.shape[1] > 0 else None
+                    mod = _build_fixed_arima(selected_order, selected_seas_order, selected_c)
+                    mod.fit(train)
+                    bb_fc = mod.forecast(test_size, exog_t)
+                    return (*_score_fold(idx, train, test, bb_fc), mod)
+
+                tail_list = _run_parallel(
+                    _run_fixed_fold,
+                    [(idx, tr_i, te_i) for idx, (tr_i, te_i) in enumerate(splits[1:], start=1)],
+                    n_jobs=n_jobs,
+                    prefer=prefer,
+                )
+                fold_outputs.extend(r[:4] for r in tail_list)
+                self.best_model_ = tail_list[-1][4]
+
+        cv_frames = []
+        for m_vals, m1_vals, m2_vals, split_df in fold_outputs:
+            for m, v in zip(metrics, m_vals):
+                metrics_dict[m.__name__].append(v)
+            if h_split_point is not None and isinstance(h_split_point, int):
+                for m, v1, v2 in zip(metrics, m1_vals, m2_vals):
+                    metrics_dict1[m.__name__].append(v1)
+                    metrics_dict2[m.__name__].append(v2)
+            cv_frames.append(split_df)
+
+        cv_df_ = pd.concat(cv_frames, ignore_index=True) if cv_frames else pd.DataFrame()
 
         overall_performance = pd.DataFrame(
             [[m.__name__, np.mean(metrics_dict[m.__name__])] for m in metrics],

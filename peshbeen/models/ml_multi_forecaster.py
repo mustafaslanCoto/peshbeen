@@ -12,7 +12,7 @@ from ..statstools import lr_trend_model, forecast_trend
 from peshbeen.transformations import (
     box_cox_transform, back_box_cox_transform
 )
-from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff
+from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff, _run_parallel, _cap_model_inner_threads, _prefer_threads_for_model, _resolve_n_jobs
 from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import OrdinalEncoder, TargetEncoder
 import warnings
@@ -497,26 +497,8 @@ class ml_multi_forecaster:
         
         return X_all.iloc[valid_mask].copy(), y_all.iloc[valid_mask].copy(), feat_df_tiled
 
-    def fit(self, df: pd.DataFrame) -> None:
-        """
-        Fit the multi-series forecaster on the input panel DataFrame.
-
-        Parameters
-        ----------
-        df : pd.DataFrame
-            Long-format panel DataFrame containing time index, id_col, and target_col.
-
-        Returns
-        -------
-        None
-        """
-        self.df_train = df.copy()
-        X, y, _ = self.data_prep(df)
-        self.X = X
-        self.y = y
-        self.X_cols = X.columns.tolist()
-
-        # Build categorical feature parameters for native tree model training
+    def _fit_estimator(self) -> None:
+        """Fit the underlying estimator on already-prepared ``self.X`` and ``self.y``."""
         fit_kwargs = {}
         cat_cols = []
         if self.id_col_encoder is None:
@@ -542,9 +524,58 @@ class ml_multi_forecaster:
                     except Exception:
                         pass
 
-        self.model_fit = self.model.fit(X, y, **fit_kwargs)
+        self.model_fit = self.model.fit(self.X, self.y, **fit_kwargs)
 
-    def forecast(self, H: int, exog: Optional[pd.DataFrame] = None) -> Dict[str, np.ndarray]:
+    def _prepare_fold(
+        self,
+        train_df: pd.DataFrame,
+        exog_test: Optional[pd.DataFrame] = None,
+    ) -> Dict[str, Any]:
+        """
+        Precompute cross-series training matrix, per-series transform metadata, and
+        encoded test exogenous features strictly from ``train_df`` (leak-free).
+        """
+        self.df_train = train_df.copy()
+        X, y, _ = self.data_prep(train_df)
+        self.X = X
+        self.y = y
+        self.X_cols = X.columns.tolist()
+
+        prepared_exog = self.data_prep(exog_test) if exog_test is not None else None
+        state = {k: v for k, v in self.__dict__.items() if k not in ("model", "model_fit")}
+        return {"state": state, "prepared_exog": prepared_exog}
+
+    def _fit_prepared(self, bundle: Dict[str, Any]) -> None:
+        """Fit only the estimator using a cached fold bundle from ``_prepare_fold``."""
+        self.__dict__.update(bundle["state"])
+        self._fit_estimator()
+
+    def fit(self, df: pd.DataFrame) -> None:
+        """
+        Fit the multi-series forecaster on the input panel DataFrame.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Long-format panel DataFrame containing time index, id_col, and target_col.
+
+        Returns
+        -------
+        None
+        """
+        self.df_train = df.copy()
+        X, y, _ = self.data_prep(df)
+        self.X = X
+        self.y = y
+        self.X_cols = X.columns.tolist()
+        self._fit_estimator()
+
+    def forecast(
+        self,
+        H: int,
+        exog: Optional[pd.DataFrame] = None,
+        _prepared_exog: bool = False,
+    ) -> Dict[str, np.ndarray]:
         """
         Recursive multi-step forecast across all target series using pre-allocated high-speed memory buffers.
 
@@ -566,7 +597,7 @@ class ml_multi_forecaster:
         if exog is not None:
             if not isinstance(exog, pd.DataFrame):
                 raise ValueError("Exogenous features must be provided as a pandas DataFrame.")
-            prep_exog = self.data_prep(exog)
+            prep_exog = exog if _prepared_exog else self.data_prep(exog)
 
         series_ids = self.series_ids
         N = len(series_ids)
@@ -808,7 +839,8 @@ class ml_multi_forecaster:
         test_size: int,
         metrics: List[Callable],
         step_size: Optional[int] = None,
-        ref_series_id: Optional[str] = None
+        ref_series_id: Optional[str] = None,
+        n_jobs: int = 1,
     ) -> pd.DataFrame:
         """
         Expanding-window cross-validation evaluated across all series.
@@ -826,6 +858,8 @@ class ml_multi_forecaster:
             Step size for expanding window. If None, defaults to test_size.
         ref_series_id : str, optional
             Reference series ID to determine cutoff dates for cross-validation. If None, the series with the fewest observations is used.
+        n_jobs : int, default 1
+            Number of parallel workers across independent CV folds (``-1`` uses all CPUs).
         Returns
         -------
         pd.DataFrame
@@ -842,10 +876,10 @@ class ml_multi_forecaster:
         splits = list(splitter.split(ref_df))
 
         metric_names = [getattr(m, '__name__', m.__class__.__name__) for m in metrics]
-        rows = []
         fold_scores = {mname: {s: [] for s in series_ids} for mname in metric_names}
 
-        for fold, (train_idx, test_idx) in enumerate(splits):
+        def _run_fold(fold_args, template):
+            fold, train_idx, test_idx = fold_args
             cutoff = ref_df.index[train_idx[-1]]
             test_dates = ref_df.index[test_idx] ## test dates or timestamps for this fold
             H_fold = len(test_dates)
@@ -853,7 +887,7 @@ class ml_multi_forecaster:
             train_df = dfc[dfc.index <= cutoff]
             test_df = dfc[dfc.index.isin(test_dates)]
 
-            forecaster = copy.deepcopy(self)
+            forecaster = copy.deepcopy(template)
             forecaster.fit(train_df)
 
             fold_exog = test_df.drop(columns=[self.target_col])
@@ -862,13 +896,15 @@ class ml_multi_forecaster:
 
             preds = forecaster.forecast(H=H_fold, exog=fold_exog)
 
+            fold_rows = []
+            s_scores = {}
             for s in series_ids:
                 s_test = test_df[test_df[self.id_col] == s]
                 y_true = s_test[self.target_col].values
                 y_pred = preds[s][:len(y_true)]
 
                 for h_idx, (d, yt, yp) in enumerate(zip(s_test.index, y_true, y_pred)):
-                    rows.append({
+                    fold_rows.append({
                         'fold': fold + 1,
                         self.id_col: s,
                         'cutoff_date': cutoff,
@@ -877,14 +913,37 @@ class ml_multi_forecaster:
                         'y_pred': yp
                     })
 
+                s_train = train_df[train_df[self.id_col] == s]
+                y_train_s = s_train[self.target_col].values
+                sc_list = []
                 for mfunc, mname in zip(metrics, metric_names):
-                    s_train = train_df[train_df[self.id_col] == s]
-                    y_train_s = s_train[self.target_col].values
                     try:
                         score = mfunc(y_true, y_pred, y_train=y_train_s)
                     except TypeError:
                         score = mfunc(y_true, y_pred)
-                    fold_scores[mname][s].append(score)
+                    sc_list.append(score)
+                s_scores[s] = sc_list
+
+            return fold_rows, s_scores
+
+        fold_items = [(fold, tr_i, te_i) for fold, (tr_i, te_i) in enumerate(splits)]
+        template = copy.deepcopy(self)
+        if _resolve_n_jobs(n_jobs) > 1 and len(fold_items) > 1:
+            _cap_model_inner_threads(template)
+        prefer = "threads" if _prefer_threads_for_model(template) else "processes"
+        fold_outputs = _run_parallel(
+            lambda item: _run_fold(item, template),
+            fold_items,
+            n_jobs=n_jobs,
+            prefer=prefer,
+        )
+
+        rows = []
+        for fold_rows, s_scores in fold_outputs:
+            rows.extend(fold_rows)
+            for s in series_ids:
+                for mname, sc in zip(metric_names, s_scores[s]):
+                    fold_scores[mname][s].append(sc)
 
         df_detailed = pd.DataFrame(rows)
 

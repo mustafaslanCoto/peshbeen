@@ -10,7 +10,7 @@ import copy
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from ..transformations import (box_cox_transform, back_box_cox_transform,
                                       rolling_quantile, expanding_mean, expanding_std, expanding_quantile)
-from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff
+from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff, _run_parallel, _prefer_threads_for_model, _resolve_n_jobs
 from ..model_selection import SplitTimeSeries
 from ..statstools import lr_trend_model, forecast_trend
 # dot not show warnings
@@ -708,7 +708,8 @@ class ms_arr:
                        metrics: List[Callable],
                        step_size: int = 1,
                        n_iter: int = 1,
-                       h_split_point: Optional[int] = None
+                       h_split_point: Optional[int] = None,
+                       n_jobs: int = 1,
                        ) -> Union[pd.DataFrame, Tuple[pd.DataFrame, pd.DataFrame]]:
         
         """
@@ -730,6 +731,9 @@ class ms_arr:
             Number of EM iterations to run for each training fold.
         h_split_point : Optional[int], default=None
             If provided, split the test set into two parts at this index and evaluate metrics separately on each part.
+        n_jobs : int, default 1
+            Number of parallel workers for independent CV folds (``-1`` uses all CPUs).
+            Uses threads because the Rust EM solver releases the GIL.
         
         Returns
         -------
@@ -742,47 +746,80 @@ class ms_arr:
         
         self.iter = n_iter
 
-        cv_df_ = pd.DataFrame()
         tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
+        splits = list(tscv.split(df))
         metrics_dict = {m.__name__: [] for m in metrics}
         if h_split_point is not None:
             metrics_dict1 = {m.__name__: [] for m in metrics}
             metrics_dict2 = {m.__name__: [] for m in metrics}
-        for idx, (train_index, test_index) in enumerate(tscv.split(df)):
+
+        # Evaluate one fold on the given model instance (self when sequential, clone when parallel)
+        def _run_fold(fold_args, fold_model):
+            idx, train_index, test_index = fold_args
             train, test = df.iloc[train_index], df.iloc[test_index]
             x_test = test.drop(columns=[self.target_col])
             y_test = np.array(test[self.target_col])
 
-            self.fit(train)
-
-            # Forecast using the model
+            fold_model.fit(train)
             exog_t = x_test if x_test.shape[1] > 0 else None
-            bb_forecast = self.forecast(test_size, exog_t)
-            # Evaluate each metric
-            for m in metrics:
-                if m.__name__ in ['MASE', 'SMAE', 'SRMSE', 'RMSSE']:
-                    eval_val = m(y_test, bb_forecast, np.array(train[self.target_col]))
-                else:
-                    eval_val = m(y_test, bb_forecast)
-                metrics_dict[m.__name__].append(eval_val)
+            bb_forecast = fold_model.forecast(test_size, exog_t)
+
+            m_vals = [
+                m(y_test, bb_forecast, np.array(train[self.target_col]))
+                if m.__name__ in ['MASE', 'SMAE', 'SRMSE', 'RMSSE']
+                else m(y_test, bb_forecast)
+                for m in metrics
+            ]
+            m1_vals, m2_vals = [], []
             if h_split_point is not None and isinstance(h_split_point, int):
                 y_test_1, y_test_2 = y_test[:h_split_point], y_test[h_split_point:]
                 bb_forecast_1, bb_forecast_2 = bb_forecast[:h_split_point], bb_forecast[h_split_point:]
                 for m in metrics:
                     if m.__name__ in ['MASE', 'SMAE', 'SRMSE', 'RMSSE']:
-                        eval_val1 = m(y_test_1, bb_forecast_1, np.array(train[self.target_col]))
-                        eval_val2 = m(y_test_2, bb_forecast_2, np.array(train[self.target_col]))
+                        m1_vals.append(m(y_test_1, bb_forecast_1, np.array(train[self.target_col])))
+                        m2_vals.append(m(y_test_2, bb_forecast_2, np.array(train[self.target_col])))
                     else:
-                        eval_val1 = m(y_test_1, bb_forecast_1)
-                        eval_val2 = m(y_test_2, bb_forecast_2)
-                    metrics_dict1[m.__name__].append(eval_val1)
-                    metrics_dict2[m.__name__].append(eval_val2)
+                        m1_vals.append(m(y_test_1, bb_forecast_1))
+                        m2_vals.append(m(y_test_2, bb_forecast_2))
 
-            ## store results for this split
-            split_results = {"cutoff": np.repeat(train.index[-1], len(test)), "fold_index": test.index,
-                             "horizon": np.arange(1, len(test) + 1),
-                            "split": np.repeat(f"fold_{idx+1}", len(test)), "y_true": y_test, "y_pred": bb_forecast}
-            cv_df_ = pd.concat([cv_df_, pd.DataFrame(split_results)], ignore_index=True)
+            split_df = pd.DataFrame({
+                "cutoff": np.repeat(train.index[-1], len(test)),
+                "fold_index": test.index,
+                "horizon": np.arange(1, len(test) + 1),
+                "split": np.repeat(f"fold_{idx+1}", len(test)),
+                "y_true": y_test,
+                "y_pred": bb_forecast,
+            })
+            return m_vals, m1_vals, m2_vals, split_df, fold_model
+
+        fold_items = [(idx, tr_i, te_i) for idx, (tr_i, te_i) in enumerate(splits)]
+        if _resolve_n_jobs(n_jobs) <= 1 or len(fold_items) <= 1:
+            # Sequential path preserves warm-start progression across consecutive folds
+            fold_outputs = [_run_fold(item, self) for item in fold_items]
+        else:
+            # Parallel path clones the initialized model per fold; Rust EM releases the GIL
+            template = copy.deepcopy(self)
+            prefer = "threads" if _prefer_threads_for_model(self) else "processes"
+            fold_outputs = _run_parallel(
+                lambda item: _run_fold(item, copy.deepcopy(template)),
+                fold_items,
+                n_jobs=n_jobs,
+                prefer=prefer,
+            )
+            self.__dict__.update(fold_outputs[-1][4].__dict__)
+
+        cv_frames = []
+        for m_vals, m1_vals, m2_vals, split_df, _ in fold_outputs:
+            for m, v in zip(metrics, m_vals):
+                metrics_dict[m.__name__].append(v)
+            if h_split_point is not None and isinstance(h_split_point, int):
+                for m, v1, v2 in zip(metrics, m1_vals, m2_vals):
+                    metrics_dict1[m.__name__].append(v1)
+                    metrics_dict2[m.__name__].append(v2)
+            cv_frames.append(split_df)
+
+        # Single concatenation avoids O(n_folds^2) DataFrame copying inside the loop
+        cv_df_ = pd.concat(cv_frames, ignore_index=True) if cv_frames else pd.DataFrame()
 
         overall_performance = [[m.__name__, np.mean(metrics_dict[m.__name__])] for m in metrics]
         overall_performance = pd.DataFrame(overall_performance).rename(columns={0: "eval_metric", 1: "overall_score"})

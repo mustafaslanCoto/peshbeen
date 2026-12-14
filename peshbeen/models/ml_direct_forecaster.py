@@ -12,7 +12,7 @@ from ..model_selection import SplitTimeSeries
 from ..statstools import lr_trend_model, forecast_trend
 from ..transformations import (box_cox_transform, back_box_cox_transform,
                                       rolling_quantile, expanding_mean, expanding_std, expanding_quantile)
-from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff
+from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff, _run_parallel, _cap_model_inner_threads, _prefer_threads_for_model, _resolve_n_jobs
 # dot not show warnings
 import warnings
 warnings.filterwarnings("ignore")
@@ -37,7 +37,8 @@ class ml_direct_forecaster:
         box_cox_biasadj: bool = False,
         cat_variables: Optional[List[str]] = None,
         categorical_encoder: Optional[Any] = None,
-        future_exog_cols: Optional[List[str]] = None
+        future_exog_cols: Optional[List[str]] = None,
+        n_jobs: int = 1,
     ) -> None:
 
         """
@@ -79,6 +80,8 @@ class ml_direct_forecaster:
             Categorical encoder object (e.g. OneHotEncoder(), MeanEncoder(), etc.) to apply to the categorical variables specified in cat_variables. The encoder should have fit() and transform() methods that can be applied to the input DataFrame. Default is None (no categorical encoding) and if None, categorical variables can only be used if the model can handle them natively (e.g. LGBM or CatBoost).
         future_exog_cols : list of str, optional
             List of column names for future exogenous variables that needs to be considered for each horizons. Those columns will be considered when exogenous variables, including those future values, are provided during forecasting.
+        n_jobs : int, default 1
+            Number of parallel workers for fitting the independent horizon models inside ``fit()`` (``-1`` uses all CPUs).
         """
 
         if isinstance(model, type) or not (hasattr(model, "fit") and hasattr(model, "predict")):
@@ -89,6 +92,7 @@ class ml_direct_forecaster:
             )
         self.model = model
         self.model_name = self.model.__class__.__name__
+        self.n_jobs = n_jobs
         self.target_col = target_col
         if isinstance(H, int):
             self.H = list(range(1, H + 1))
@@ -284,6 +288,107 @@ class ml_direct_forecaster:
     # Train one model per horizon h by shifting the target h steps forward
     # ─────────────────────────────────────────────────────────────────────────
 
+    def _build_horizon_xy(self, base_df: pd.DataFrame) -> Dict[int, Tuple[pd.DataFrame, pd.Series]]:
+        """Build shifted ``(X_h, y_h)`` matrices once per fold for each direct horizon ``h``."""
+        horizon_xy = {}
+        for h in self.H:
+            df_h = base_df.copy()
+            df_h[self.target_col] = base_df[self.target_col].shift(-h)
+
+            if self.future_exog_enc is not None:
+                for col in self.future_exog_enc:
+                    df_h[col] = base_df[col].shift(-h)
+            df_h = df_h.dropna()
+
+            horizon_xy[h] = (df_h.drop(columns=[self.target_col]), df_h[self.target_col])
+        return horizon_xy
+
+    def _fit_horizon_dict(self, horizon_xy: Dict[int, Tuple[pd.DataFrame, pd.Series]]) -> None:
+        """Fit per-horizon direct models from ``horizon_xy``, parallelized across horizons when ``self.n_jobs != 1``."""
+        self.direct_models = {}
+        fit_kwargs = {}
+
+        if self.model_name == "LGBMRegressor" and self.cat_encoder is None:
+            fit_kwargs = {"categorical_feature": self.cat_variables}
+        elif self.model_name == "CatBoostRegressor" and self.cat_encoder is None:
+            fit_kwargs = {"cat_features": self.cat_variables, "verbose": False}
+
+        def _fit_one(h: int, cap_inner: bool = False):
+            X_h, y_h = horizon_xy[h]
+            model_h = copy.deepcopy(self.model)
+            if cap_inner:
+                inner = getattr(model_h, "estimator", model_h)
+                for target in (model_h, inner):
+                    if hasattr(target, "get_params") and hasattr(target, "set_params"):
+                        try:
+                            params = target.get_params(deep=False)
+                        except Exception:
+                            params = {}
+                        for p_name in ("n_jobs", "nthread", "thread_count"):
+                            if p_name in params and (params[p_name] is None or params[p_name] != 1):
+                                try:
+                                    target.set_params(**{p_name: 1})
+                                except Exception:
+                                    pass
+            return h, model_h.fit(X_h, y_h, **fit_kwargs)
+
+        if _resolve_n_jobs(self.n_jobs) <= 1 or len(self.H) <= 1:
+            for h in self.H:
+                _, fitted_h = _fit_one(h, cap_inner=False)
+                self.direct_models[h] = fitted_h
+        else:
+            prefer = "threads" if _prefer_threads_for_model(self) else "processes"
+            for h, fitted_h in _run_parallel(
+                lambda h_val: _fit_one(h_val, cap_inner=True),
+                self.H,
+                n_jobs=self.n_jobs,
+                prefer=prefer,
+            ):
+                self.direct_models[h] = fitted_h
+
+    def _prepare_fold(
+        self,
+        train_df: pd.DataFrame,
+        exog_test: Optional[pd.DataFrame] = None,
+    ) -> Dict[str, Any]:
+        """
+        Precompute transformed base features, horizon-shifted ``(X_h, y_h)`` matrices,
+        and prepared test exogenous inputs strictly from ``train_df`` (leak-free).
+        """
+        base_df = self.data_prep(train_df)
+
+        if self.future_exog is not None:
+            self.future_exog_enc = [
+                c for c in base_df.columns
+                if any(c == col or c.startswith(f"{col}_") for col in self.future_exog)
+            ]
+        else:
+            self.future_exog_enc = None
+
+        self.X = base_df.drop(columns=[self.target_col])
+        self.feature_cols = self.X.columns.tolist()
+        self.y_base = base_df[self.target_col]
+
+        horizon_xy = self._build_horizon_xy(base_df)
+
+        prepared_exog = None
+        if exog_test is not None:
+            if self.future_exog is not None:
+                missing_cols = [col for col in self.future_exog if col not in exog_test.columns]
+                if missing_cols:
+                    raise ValueError(f"Exogenous data is missing required future columns: {missing_cols}")
+            else:
+                raise ValueError("Model was not initialized to use future exogenous variables, but exog data was provided. Please initialize the model with future_exog_cols or remove exog from forecast input.")
+            prepared_exog = self.data_prep(exog_test).reset_index(drop=True)
+
+        state = {k: v for k, v in self.__dict__.items() if k not in ("model", "direct_models", "n_jobs")}
+        return {"state": state, "horizon_xy": horizon_xy, "prepared_exog": prepared_exog}
+
+    def _fit_prepared(self, bundle: Dict[str, Any]) -> None:
+        """Fit per-horizon models directly from a cached fold bundle."""
+        self.__dict__.update(bundle["state"])
+        self._fit_horizon_dict(bundle["horizon_xy"])
+
     def fit(self, df: pd.DataFrame) -> None:
         """
         Fit a separate model for each horizon h in 1..H.
@@ -296,11 +401,9 @@ class ml_direct_forecaster:
         df : pd.DataFrame
             Training DataFrame containing the target and any feature columns.
         """
-
         # Run data_prep once to get the transformed feature matrix (lags, transforms, etc.)
         # We reuse X across all horizons — only y changes (shifted per horizon h)
         base_df = self.data_prep(df)
-
 
         # resolve future_exog column names after encoding
         if self.future_exog is not None:
@@ -318,32 +421,8 @@ class ml_direct_forecaster:
         # Store state needed for forecast post-processing
         self.y_base = base_df[self.target_col]
 
-        self.direct_models = {}
-
-        fit_kwargs = {}
-
-        if self.model_name == "LGBMRegressor" and self.cat_encoder is None:
-            fit_kwargs = {"categorical_feature": self.cat_variables}
-        elif self.model_name == "CatBoostRegressor" and self.cat_encoder is None:
-            fit_kwargs = {"cat_features": self.cat_variables, "verbose": False}
-
-        for h in self.H:
-            # Shift target h steps forward: row i now contains the value h steps ahead
-            df_h = base_df.copy()
-            df_h[self.target_col] = base_df[self.target_col].shift(-h)
-
-            if self.future_exog_enc is not None:
-                for col in self.future_exog_enc:
-                    df_h[col] = base_df[col].shift(-h)
-            df_h = df_h.dropna()
-
-            X_h = df_h.drop(columns=[self.target_col])
-            y_h = df_h[self.target_col]
-
-            model_h = copy.deepcopy(self.model)
-
-            fitted_h = model_h.fit(X_h, y_h, **fit_kwargs)
-            self.direct_models[h] = fitted_h
+        horizon_xy = self._build_horizon_xy(base_df)
+        self._fit_horizon_dict(horizon_xy)
 
     # ─────────────────────────────────────────────────────────────────────────
     # FORECAST
@@ -353,7 +432,8 @@ class ml_direct_forecaster:
     def forecast(
         self,
         H: int,
-        exog: Optional[pd.DataFrame] = None
+        exog: Optional[pd.DataFrame] = None,
+        _prepared_exog: bool = False,
     ) -> np.ndarray:
         """
         Generate direct multi-step forecasts. Each horizon h is predicted
@@ -378,7 +458,7 @@ class ml_direct_forecaster:
 
         # ── Prepare exog ──────────────────────────────────────────────────────
 
-        if exog is not None:
+        if exog is not None and not _prepared_exog:
             if self.future_exog is not None:
                 missing_cols = [col for col in self.future_exog if col not in exog.columns]
                 if missing_cols:
@@ -486,7 +566,8 @@ class ml_direct_forecaster:
                        cv_split: int,
                        metrics: List[Callable],
                        step_size: int = 1,
-                       h_split_point: Optional[int] = None
+                       h_split_point: Optional[int] = None,
+                       n_jobs: int = 1,
                        ) -> Tuple[pd.DataFrame, pd.DataFrame]:
         """
         Run cross-validation using time series splits.
@@ -503,6 +584,10 @@ class ml_direct_forecaster:
             Step size to move the test window forward in each split.
         h_split_point : int or None, default None
             Optional index to split the test set into two parts for separate evaluation (e.g. to evaluate short-term vs long-term performance). If None, no split is done.
+        n_jobs : int, default 1
+            Number of parallel workers across independent CV folds (``-1`` uses all CPUs).
+            Inner horizon parallelism (``self.n_jobs``) is capped to 1 inside CV workers
+            to prevent nested thread oversubscription.
 
         Returns
         -------
@@ -514,46 +599,79 @@ class ml_direct_forecaster:
         eval_indices = [h - 1 for h in self.H]
         test_size = max(self.H)
 
-        cv_df_ = pd.DataFrame()
         tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
+        splits = list(tscv.split(df))
         metrics_dict = {m.__name__: [] for m in metrics}
         if h_split_point is not None:
             metrics_dict1 = {m.__name__: [] for m in metrics}
             metrics_dict2 = {m.__name__: [] for m in metrics}
-        for idx, (train_index, test_index) in enumerate(tscv.split(df)):
+
+        def _run_fold(fold_args, fold_model):
+            idx, train_index, test_index = fold_args
             train, test = df.iloc[train_index], df.iloc[test_index]
             x_test = test.drop(columns=[self.target_col])
-            y_test = np.array(test[self.target_col])
-            y_test = y_test[eval_indices]
+            y_test = np.array(test[self.target_col])[eval_indices]
 
-            self.fit(train)
+            fold_model.fit(train)
             exog_t = x_test if x_test.shape[1] > 0 else None
-            bb_forecast = self.forecast(test_size, exog_t)
-            # Evaluate each metric
-            for m in metrics:
-                if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]:
-                    eval_val = m(y_test, bb_forecast, train[self.target_col])
-                else:
-                    eval_val = m(y_test, bb_forecast)
-                metrics_dict[m.__name__].append(eval_val)
+            bb_forecast = fold_model.forecast(test_size, exog_t)
+
+            m_vals = [
+                m(y_test, bb_forecast, train[self.target_col])
+                if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]
+                else m(y_test, bb_forecast)
+                for m in metrics
+            ]
+            m1_vals, m2_vals = [], []
             if h_split_point is not None and isinstance(h_split_point, int):
                 y_test_1, y_test_2 = y_test[:h_split_point], y_test[h_split_point:]
                 bb_forecast_1, bb_forecast_2 = bb_forecast[:h_split_point], bb_forecast[h_split_point:]
                 for m in metrics:
                     if m.__name__ in ['MASE', 'SMAE', 'SRMSE', 'RMSSE']:
-                        eval_val1 = m(y_test_1, bb_forecast_1, np.array(train[self.target_col]))
-                        eval_val2 = m(y_test_2, bb_forecast_2, np.array(train[self.target_col]))
+                        m1_vals.append(m(y_test_1, bb_forecast_1, np.array(train[self.target_col])))
+                        m2_vals.append(m(y_test_2, bb_forecast_2, np.array(train[self.target_col])))
                     else:
-                        eval_val1 = m(y_test_1, bb_forecast_1)
-                        eval_val2 = m(y_test_2, bb_forecast_2)
-                    metrics_dict1[m.__name__].append(eval_val1)
-                    metrics_dict2[m.__name__].append(eval_val2)
+                        m1_vals.append(m(y_test_1, bb_forecast_1))
+                        m2_vals.append(m(y_test_2, bb_forecast_2))
 
-            ## store results for this split
             x_test_idx = x_test.iloc[eval_indices]
-            split_results = {"cutoff": np.repeat(x_test_idx.index[0], len(y_test)), "index": x_test_idx.index,
-                            "split": np.repeat(f"fold_{idx+1}", len(y_test)), "y_true": y_test, "y_pred": bb_forecast}
-            cv_df_ = pd.concat([cv_df_, pd.DataFrame(split_results)], ignore_index=True)
+            split_df = pd.DataFrame({
+                "cutoff": np.repeat(x_test_idx.index[0], len(y_test)),
+                "index": x_test_idx.index,
+                "split": np.repeat(f"fold_{idx+1}", len(y_test)),
+                "y_true": y_test,
+                "y_pred": bb_forecast,
+            })
+            return m_vals, m1_vals, m2_vals, split_df, fold_model
+
+        fold_items = [(idx, tr_i, te_i) for idx, (tr_i, te_i) in enumerate(splits)]
+        if _resolve_n_jobs(n_jobs) <= 1 or len(fold_items) <= 1:
+            fold_outputs = [_run_fold(item, self) for item in fold_items]
+        else:
+            template = copy.deepcopy(self)
+            _cap_model_inner_threads(template)
+            prefer = "threads" if _prefer_threads_for_model(template) else "processes"
+            fold_outputs = _run_parallel(
+                lambda item: _run_fold(item, copy.deepcopy(template)),
+                fold_items,
+                n_jobs=n_jobs,
+                prefer=prefer,
+            )
+            saved_n_jobs = self.n_jobs
+            self.__dict__.update(fold_outputs[-1][4].__dict__)
+            self.n_jobs = saved_n_jobs
+
+        cv_frames = []
+        for m_vals, m1_vals, m2_vals, split_df, _ in fold_outputs:
+            for m, v in zip(metrics, m_vals):
+                metrics_dict[m.__name__].append(v)
+            if h_split_point is not None and isinstance(h_split_point, int):
+                for m, v1, v2 in zip(metrics, m1_vals, m2_vals):
+                    metrics_dict1[m.__name__].append(v1)
+                    metrics_dict2[m.__name__].append(v2)
+            cv_frames.append(split_df)
+
+        cv_df_ = pd.concat(cv_frames, ignore_index=True) if cv_frames else pd.DataFrame()
 
         overall_performance = [[m.__name__, np.mean(metrics_dict[m.__name__])] for m in metrics]
         overall_performance = pd.DataFrame(overall_performance).rename(columns={0: "eval_metric", 1: "overall_score"})

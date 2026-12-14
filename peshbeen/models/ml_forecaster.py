@@ -12,7 +12,7 @@ from ..model_selection import SplitTimeSeries
 from ..statstools import lr_trend_model, forecast_trend
 from ..transformations import (box_cox_transform, back_box_cox_transform,
                                       rolling_quantile, expanding_mean, expanding_std, expanding_quantile)
-from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff
+from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff, _run_parallel, _prefer_threads_for_model, _cap_model_inner_threads, _resolve_n_jobs
 from sklearn.compose import ColumnTransformer
 # dot not show warnings
 import warnings
@@ -294,22 +294,8 @@ class ml_forecaster:
     # FIT
     # ─────────────────────────────────────────────────────────────────────────
 
-    def fit(self,
-            df: pd.DataFrame
-            ) -> None:
-        """
-        Fit the model to the training data after applying the specified data preparation steps.
-
-        Parameters
-        ----------
-        df : pd.DataFrame
-            Training DataFrame containing the target and any feature columns.
-        """
-        
-        model_df = self.data_prep(df)
-        self.X = model_df.drop(columns=[self.target_col])
-        self.y = model_df[self.target_col]
-        
+    def _fit_estimator(self, X: pd.DataFrame, y: pd.Series) -> None:
+        """Fit the underlying regressor on pre-built `(X, y)` matrices."""
         fit_kwargs = {}
 
         if self.model_name == "LGBMRegressor" and self.cat_encoder is None:
@@ -329,7 +315,56 @@ class ml_forecaster:
                 except Exception:
                     pass
 
-        self.model_fit = self.model.fit(self.X, self.y, **fit_kwargs)
+        self.model_fit = self.model.fit(X, y, **fit_kwargs)
+
+    def _prepare_fold(
+        self,
+        train_df: pd.DataFrame,
+        exog_df: Optional[pd.DataFrame] = None,
+    ) -> dict:
+        """
+        Build leak-free training `(X, y)`, fitted preprocessing state, and encoded
+        test exogenous features once for a CV fold so tuning/feature selection
+        can reuse them across trials with identical feature/preprocessing specs.
+        """
+        model_df = self.data_prep(train_df)
+        self.X = model_df.drop(columns=[self.target_col])
+        self.y = model_df[self.target_col]
+
+        prepared_exog = None
+        if exog_df is not None:
+            prepared_exog = self.data_prep(exog_df) if self.cat_variables is not None else exog_df.copy()
+
+        # Snapshot all data_prep outputs (Box-Cox lambda, trend fits, diff buffers, encoders, X, y).
+        state = {
+            k: (copy.deepcopy(v) if k in ("cat_variables", "preprocess", "lr_model", "ets_model_fit") else v)
+            for k, v in self.__dict__.items()
+            if k not in ("model", "model_fit", "cv_summary", "tuned_params", "actuals", "prob_forecasts")
+        }
+        return {"state": state, "prepared_exog": prepared_exog}
+
+    def _fit_prepared(self, bundle: dict) -> None:
+        """Restore cached fold state from `_prepare_fold` and fit only the estimator."""
+        for attr, val in bundle["state"].items():
+            setattr(self, attr, val)
+        self._fit_estimator(self.X, self.y)
+
+    def fit(self,
+            df: pd.DataFrame
+            ) -> None:
+        """
+        Fit the model to the training data after applying the specified data preparation steps.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Training DataFrame containing the target and any feature columns.
+        """
+
+        model_df = self.data_prep(df)
+        self.X = model_df.drop(columns=[self.target_col])
+        self.y = model_df[self.target_col]
+        self._fit_estimator(self.X, self.y)
 
     # ─────────────────────────────────────────────────────────────────────────
     # predict_in_sample
@@ -412,7 +447,8 @@ class ml_forecaster:
     def forecast(
         self,
         H: int,
-        exog: Optional[pd.DataFrame] = None
+        exog: Optional[pd.DataFrame] = None,
+        _prepared_exog: bool = False,
     ) -> np.ndarray:
         """
         Recursive multi-step forecast.
@@ -430,7 +466,7 @@ class ml_forecaster:
             Forecast values of length `H`.
         """
         # ── Prepare exog ──────────────────────────────────────────────────────
-        if exog is not None:
+        if exog is not None and not _prepared_exog:
             if self.cat_variables is not None:
                 exog = self.data_prep(exog)
 
@@ -574,8 +610,9 @@ class ml_forecaster:
                        test_size: int,
                        metrics: List[Callable],
                        step_size: int = 1,
-                       h_split_point: Optional[int] = None
-                       ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+                       h_split_point: Optional[int] = None,
+                       n_jobs: int = 1
+                       ) -> pd.DataFrame:
         """
         Run cross-validation using time series splits.
 
@@ -593,58 +630,85 @@ class ml_forecaster:
             Step size to move the test window forward in each split.
         h_split_point : int or None, default None
             Optional index to split the test set into two parts for separate evaluation (e.g. to evaluate short-term vs long-term performance). If None, no split is done.
-            
+        n_jobs : int, default 1
+            Number of parallel workers across CV folds (``-1`` uses all available CPU cores).
+
         Returns
         -------
         pd.DataFrame
-            DataFrame containing overall performance metrics averaged across splits, and a DataFrame with predictions and true values for each split.
+            DataFrame containing per-split predictions and true values.
         """
 
-        # self.get_feature_importance = pd.DataFrame()
-        cv_df_ = pd.DataFrame()
         tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
-        metrics_dict = {m.__name__: [] for m in metrics}
-        if h_split_point is not None:
-            metrics_dict1 = {m.__name__: [] for m in metrics}
-            metrics_dict2 = {m.__name__: [] for m in metrics}
-        for idx, (train_index, test_index) in enumerate(tscv.split(df)):
+        splits = list(tscv.split(df))
+        use_parallel = len(splits) > 1 and _resolve_n_jobs(n_jobs) > 1
+
+        def _eval_fold(args, model_instance, apply_thread_cap=False):
+            idx, (train_index, test_index) = args
+            if apply_thread_cap:
+                # Avoid outer-fold x inner-tree OpenMP oversubscription when running folds in parallel.
+                _cap_model_inner_threads(model_instance)
             train, test = df.iloc[train_index], df.iloc[test_index]
-            x_test = test.drop(columns=[self.target_col])
-            y_test = np.array(test[self.target_col])
-            self.fit(train)
+            x_test = test.drop(columns=[model_instance.target_col])
+            y_test = np.array(test[model_instance.target_col])
+            model_instance.fit(train)
             exog_t = x_test if x_test.shape[1] > 0 else None
-            bb_forecast = self.forecast(test_size, exog_t)
-            # Evaluate each metric
+            bb_forecast = model_instance.forecast(test_size, exog_t)
+
+            fold_metrics = {}
             for m in metrics:
                 if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]:
-                    eval_val = m(y_test, bb_forecast, train[self.target_col])
+                    fold_metrics[m.__name__] = m(y_test, bb_forecast, train[model_instance.target_col])
                 else:
-                    eval_val = m(y_test, bb_forecast)
-                metrics_dict[m.__name__].append(eval_val)
+                    fold_metrics[m.__name__] = m(y_test, bb_forecast)
+
+            fold_metrics1, fold_metrics2 = {}, {}
             if h_split_point is not None and isinstance(h_split_point, int):
                 y_test_1, y_test_2 = y_test[:h_split_point-1], y_test[h_split_point-1:] # split true values into two parts based on h_split_point. -1 is subtracted from h_split_point to account for zero-based indexing and to ensure the split is done at the correct point in the array
                 bb_forecast_1, bb_forecast_2 = bb_forecast[:h_split_point-1], bb_forecast[h_split_point-1:]
                 for m in metrics:
                     if m.__name__ in ['MASE', 'SMAE', 'SRMSE', 'RMSSE']:
-                        eval_val1 = m(y_test_1, bb_forecast_1, np.array(train[self.target_col]))
-                        eval_val2 = m(y_test_2, bb_forecast_2, np.array(train[self.target_col]))
+                        fold_metrics1[m.__name__] = m(y_test_1, bb_forecast_1, np.array(train[model_instance.target_col]))
+                        fold_metrics2[m.__name__] = m(y_test_2, bb_forecast_2, np.array(train[model_instance.target_col]))
                     else:
-                        eval_val1 = m(y_test_1, bb_forecast_1)
-                        eval_val2 = m(y_test_2, bb_forecast_2)
-                    metrics_dict1[m.__name__].append(eval_val1)
-                    metrics_dict2[m.__name__].append(eval_val2)
-            
-            ## store results for this split
-            split_results = {"cutoff": np.repeat(train.index[-1], len(test)), "fold_index": test.index,
-                             "horizon": np.arange(1, len(test) + 1),
-                            "split": np.repeat(f"fold_{idx+1}", len(test)), "y_true": y_test, "y_pred": bb_forecast}
-            cv_df_ = pd.concat([cv_df_, pd.DataFrame(split_results)], ignore_index=True)
+                        fold_metrics1[m.__name__] = m(y_test_1, bb_forecast_1)
+                        fold_metrics2[m.__name__] = m(y_test_2, bb_forecast_2)
 
-            ## get feature importance for this split if available and store in dataframe
-            # feature_importance_df = pd.DataFrame({'feature': self.model_fit.feature_names_in_, 'importance': self.model_fit.feature_importances_})
-            # feature_importance_df = feature_importance_df.sort_values('importance', ascending=False)
-            # feature_importance_df['split'] = f"fold_{idx+1}"
-            # self.get_feature_importance = pd.concat([self.get_feature_importance, feature_importance_df], ignore_index=True)
+            split_results = {
+                "cutoff": np.repeat(train.index[-1], len(test)),
+                "fold_index": test.index,
+                "horizon": np.arange(1, len(test) + 1),
+                "split": np.repeat(f"fold_{idx+1}", len(test)),
+                "y_true": y_test,
+                "y_pred": bb_forecast,
+            }
+            return pd.DataFrame(split_results), fold_metrics, fold_metrics1, fold_metrics2, model_instance
+
+        if use_parallel:
+            # Clone an isolated forecaster per fold so parallel workers never mutate shared state.
+            prefer = "threads" if _prefer_threads_for_model(self) else "processes"
+            fold_results = _run_parallel(
+                lambda item: _eval_fold(item, self.copy(), apply_thread_cap=True),
+                list(enumerate(splits)),
+                n_jobs=n_jobs,
+                prefer=prefer,
+            )
+            if fold_results:
+                self.__dict__.update(fold_results[-1][4].__dict__)
+        else:
+            # Clone an isolated forecaster per fold sequentially too so per-fold state (e.g. Box-Cox lambda) matches n_jobs != 1 without fold leakage.
+            fold_results = [_eval_fold(item, self.copy()) for item in enumerate(splits)]
+            if fold_results:
+                self.__dict__.update(fold_results[-1][4].__dict__)
+
+        fold_frames = [res[0] for res in fold_results]
+        metrics_dict = {m.__name__: [res[1][m.__name__] for res in fold_results] for m in metrics}
+        if h_split_point is not None and isinstance(h_split_point, int):
+            metrics_dict1 = {m.__name__: [res[2][m.__name__] for res in fold_results] for m in metrics}
+            metrics_dict2 = {m.__name__: [res[3][m.__name__] for res in fold_results] for m in metrics}
+
+        # Concatenate all fold DataFrames once rather than inside the loop.
+        cv_df_ = pd.concat(fold_frames, ignore_index=True) if fold_frames else pd.DataFrame()
 
         overall_performance = [[m.__name__, np.mean(metrics_dict[m.__name__])] for m in metrics]
         overall_performance = pd.DataFrame(overall_performance).rename(columns={0: "eval_metric", 1: "overall_score"})

@@ -5,8 +5,11 @@ __all__ = ['SplitTimeSeries', 'optuna_tune', 'optuna_tune_multi', 'forward_featu
            'optuna_feature_selection', 'optuna_feature_selection_multi']
 
 # %% ../nbs/modules/03_model_selection.ipynb #623ad0b6
+from collections import OrderedDict
 import numpy as np
+import pandas as pd
 from typing import Optional
+from .helpers import _run_parallel, _cap_model_inner_threads, _prefer_threads_for_model, _resolve_n_jobs
 
 #------------------------------------------------------------------------------
 # Parametric Time Series Split
@@ -55,6 +58,160 @@ class SplitTimeSeries:
             train_index = np.arange(0, test_start)
             test_index = np.arange(test_start, test_end)
             yield train_index, test_index
+
+
+def _freeze_cache_obj(val):
+    """Convert nested model preprocessing configs/objects into a deterministic hashable key."""
+    if val is None or isinstance(val, (bool, str, bytes)):
+        return val
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        fval = float(val)
+        return ("nan",) if np.isnan(fval) else fval
+    if isinstance(val, tuple):
+        return ("tuple", tuple(_freeze_cache_obj(x) for x in val))
+    if isinstance(val, list):
+        return ("list", tuple(_freeze_cache_obj(x) for x in val))
+    if isinstance(val, (set, frozenset)):
+        return ("set", tuple(sorted((_freeze_cache_obj(x) for x in val), key=repr)))
+    if isinstance(val, dict):
+        return (
+            "dict",
+            tuple(sorted((_freeze_cache_obj(k), _freeze_cache_obj(v)) for k, v in val.items())),
+        )
+    if isinstance(val, np.ndarray):
+        return ("ndarray", tuple(val.shape), str(val.dtype), hash(val.tobytes()))
+    if hasattr(val, "get_name") and hasattr(val, "__dict__"):
+        clean_dict = {k: v for k, v in vars(val).items() if not callable(v)}
+        return (val.__class__.__qualname__, val.get_name(), _freeze_cache_obj(clean_dict))
+    if hasattr(val, "get_params"):
+        return (val.__class__.__module__, val.__class__.__qualname__, _freeze_cache_obj(val.get_params(deep=True)))
+    return (type(val).__qualname__, id(val))
+
+
+def _model_prep_key(model_obj):
+    """Build a hashable key capturing every attribute that alters `_prepare_fold` outputs."""
+    prep_attrs = (
+        "target_col", "id_col", "target_cols",
+        "n_lag", "lags", "lag_transform",
+        "box_cox", "lamda", "lamdas", "biasadj", "box_cox_biasadj",
+        "difference", "diffs", "season_diff", "seasonal_diff", "season_diffs",
+        "trend", "pol", "pol_degree", "ets_params", "ets_model", "ets_fit",
+        "cps", "change_points",
+        "cat_variables", "cat_encoder", "categorical_encoder", "cat_encoder_key",
+        "id_col_encoder", "series_encoding", "target_scaler", "future_exog", "H",
+        "add_lags", "exog_scaling", "scale_target", "zero_shift",
+    )
+    m_name = model_obj.get_name() if hasattr(model_obj, "get_name") else type(model_obj).__name__
+    return (
+        m_name,
+        getattr(model_obj, "cat_encoder", None) is None,
+        tuple((attr, _freeze_cache_obj(getattr(model_obj, attr, None))) for attr in prep_attrs),
+    )
+
+
+class _LRUFoldCache:
+    """Bounded per-(feature_spec, fold_idx) LRU cache for preprocessed CV fold bundles."""
+
+    def __init__(self, max_entries: int = 128):
+        self.max_entries = max(1, int(max_entries))
+        self._store: OrderedDict = OrderedDict()
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, group_key, step_idx: int):
+        full_key = (group_key, step_idx)
+        val = self._store.get(full_key)
+        if val is not None:
+            self._store.move_to_end(full_key)
+            self.hits += 1
+            return val
+        self.misses += 1
+        return None
+
+    def put(self, group_key, step_idx: int, value) -> None:
+        full_key = (group_key, step_idx)
+        self._store[full_key] = value
+        self._store.move_to_end(full_key)
+        while len(self._store) > self.max_entries:
+            self._store.popitem(last=False)
+
+    def retain_exog_sets(self, allowed_exog_tuples: set) -> None:
+        """Evict fold bundles for exog subsets that are neither active nor rollback checkpoints."""
+        stale = [k for k in self._store if k[0][0] not in allowed_exog_tuples]
+        for k in stale:
+            del self._store[k]
+
+
+def _attach_shadow_to_bundle(
+    base_bundle: dict,
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    source_cols: list,
+    shadow_cols: list,
+    target_col: str,
+    rng: np.random.Generator,
+):
+    """
+    Inject permuted numeric shadow noise columns directly into a cached `ml_forecaster`
+    `(X, prepared_exog)` fold bundle, avoiding repeating Box-Cox, detrending,
+    differencing, lags, rolling transforms, and categorical encoding.
+
+    Shadow columns are placed immediately after existing exogenous columns and before lag/transform
+    columns so `ml_forecaster.forecast()` column slicing (`[:n_exo]`, `[n_exo:]`) matches verbatim.
+    Returns None if index alignment is ambiguous or source columns contain NaNs so the caller can fall back cleanly.
+    """
+    base_state = base_bundle["state"]
+    base_X = base_state.get("X")
+    if base_X is None or not train_df.index.is_unique:
+        return None
+    pos_idx = train_df.index.get_indexer(base_X.index)
+    if (pos_idx < 0).any():
+        return None
+
+    numeric_sources = [c for c in source_cols if pd.api.types.is_numeric_dtype(train_df[c])]
+    if not numeric_sources:
+        numeric_sources = [target_col] if pd.api.types.is_numeric_dtype(train_df[target_col]) else []
+
+    # Guard against NaNs inside source columns that could drop additional rows in dropna().
+    for src_col in numeric_sources:
+        src_vals = train_df[src_col].to_numpy(dtype=float)
+        if not np.all(np.isfinite(src_vals)):
+            return None
+
+    n_tr, n_te = len(train_df), len(test_df)
+    tr_shadow_cols = {}
+    te_shadow_cols = {}
+    for j, sc in enumerate(shadow_cols):
+        if numeric_sources:
+            src_vals = train_df[numeric_sources[j % len(numeric_sources)]].to_numpy(dtype=float)
+            finite_vals = src_vals[np.isfinite(src_vals)]
+            if len(finite_vals) > 0 and float(np.std(finite_vals)) > 0.0:
+                tr_full = rng.permutation(src_vals)
+                te_full = rng.choice(finite_vals, size=n_te, replace=True)
+                tr_shadow_cols[sc] = tr_full[pos_idx]
+                te_shadow_cols[sc] = te_full
+                continue
+        tr_shadow_cols[sc] = rng.standard_normal(n_tr)[pos_idx]
+        te_shadow_cols[sc] = rng.standard_normal(n_te)
+
+    prep_exog = base_bundle.get("prepared_exog")
+    n_exo_cur = prep_exog.shape[1] if prep_exog is not None else 0
+
+    tr_sh_df = pd.DataFrame(tr_shadow_cols, index=base_X.index)
+    X_new = pd.concat([base_X.iloc[:, :n_exo_cur], tr_sh_df, base_X.iloc[:, n_exo_cur:]], axis=1)
+
+    te_sh_df = pd.DataFrame(te_shadow_cols, index=test_df.index)
+    if prep_exog is not None:
+        te_sh_df.index = prep_exog.index
+        exog_new = pd.concat([prep_exog, te_sh_df], axis=1)
+    else:
+        exog_new = te_sh_df
+
+    new_state = dict(base_state)
+    new_state["X"] = X_new
+    return {"state": new_state, "prepared_exog": exog_new}
 
 
 # %% ../nbs/modules/03_model_selection.ipynb #42ad67aa
@@ -193,6 +350,20 @@ def optuna_tune(
         if test_size <= eval_horizons:
             raise ValueError(f"eval_horizons cannot be greater than or equal to test_size ({test_size}) for recursive models, as there would be no predictions to evaluate. Please set eval_horizons to a value less than {test_size} or set eval_horizons to None.")
 
+    # Pre-slice CV folds and targets once so Optuna trials avoid repeated DataFrame slicing.
+    has_future_exog = (getattr(model, "future_exog", None) is not None) if is_direct else True
+    precomputed_folds = []
+    for train_idx, test_idx in tscv.split(df):
+        train = df.iloc[train_idx]
+        test = df.iloc[test_idx]
+        y_true = index_target(test[target_col].values)
+        exog_t = test.drop(columns=[target_col]) if (has_future_exog and test.shape[1] > 1) else None
+        precomputed_folds.append((train, test, y_true, exog_t, len(test), train[target_col]))
+
+    # Cache leak-free per-fold feature matrices across trials sharing preprocessing specs.
+    has_fold_cache = hasattr(model, "_prepare_fold") and hasattr(model, "_fit_prepared")
+    fold_cache = _LRUFoldCache(max_entries=max(len(precomputed_folds) * 4, 64)) if has_fold_cache else None
+
     def objective(trial: optuna.Trial) -> float:
         params = {name: suggest_fn(trial) for name, suggest_fn in param_space.items()}
         fit_params = _fit_params(params)
@@ -211,25 +382,29 @@ def optuna_tune(
         elif fit_params and hasattr(model_, "model") and hasattr(model_.model, "set_params"):
             model_.model.set_params(**fit_params)
 
-        for step_idx, (train_idx, test_idx) in enumerate(tscv.split(df)):
-            train = df.iloc[train_idx]
-            test = df.iloc[test_idx]
+        prep_key = _model_prep_key(model_) if has_fold_cache else None
 
-            y_true = index_target(test[target_col].values)
-            if is_direct:
-                exog_t = test.drop(columns=[target_col]) if (getattr(model_, "future_exog", None) is not None and test.shape[1] > 1) else None
+        for step_idx, (train, test, y_true, exog_t, h_len, y_train_ser) in enumerate(precomputed_folds):
+            if has_fold_cache:
+                bundle = fold_cache.get(prep_key, step_idx)
+                if bundle is None:
+                    prep_model = model_.copy()
+                    bundle = prep_model._prepare_fold(train, exog_t)
+                    fold_cache.put(prep_key, step_idx, bundle)
+                fold_model = model_.copy()
+                fold_model._fit_prepared(bundle)
+                y_pred = fold_model.forecast(H=h_len, exog=bundle["prepared_exog"], _prepared_exog=True)
             else:
-                exog_t = test.drop(columns=[target_col]) if test.shape[1] > 1 else None
-
-            model_.fit(train)
-            y_pred = model_.forecast(H=len(test), exog=exog_t)
+                fold_model = model_.copy()
+                fold_model.fit(train)
+                y_pred = fold_model.forecast(H=h_len, exog=exog_t)
 
             if eval_horizons is not None:
                 y_true = y_true[eval_horizons - 1:]
                 y_pred = y_pred[eval_horizons - 1:]
 
             if eval_metric.__name__ in ("MASE", "SMAE", "SRMSE", "RMSSE"):
-                score = eval_metric(y_true, y_pred, train[target_col])
+                score = eval_metric(y_true, y_pred, y_train_ser)
             else:
                 score = eval_metric(y_true, y_pred)
 
@@ -489,6 +664,42 @@ def optuna_tune_multi(
 
     tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
 
+    # Pre-slice panel/wide folds and series target arrays once before optimization starts.
+    precomputed_folds = []
+    for ref_train_idx, ref_test_idx in tscv.split(ref_df):
+        if is_wide:
+            train_fold = dfc.iloc[ref_train_idx]
+            test_fold = dfc.iloc[ref_test_idx]
+            exog_cols = [c for c in dfc.columns if c not in series_ids]
+            exog_fold = test_fold[exog_cols] if len(exog_cols) > 0 else None
+            H_fold = len(ref_test_idx)
+            y_true_by_s = {s: test_fold[s].values for s in eval_series_list}
+            y_train_by_s = {s: train_fold[s].values for s in eval_series_list}
+        else:
+            cutoff_date = ref_df.index[ref_train_idx[-1]]
+            test_dates = ref_df.index[ref_test_idx]
+
+            train_fold = dfc[dfc.index <= cutoff_date]
+            test_fold = dfc[(dfc.index > cutoff_date) & (dfc.index <= test_dates[-1])]
+
+            exog_cols = [c for c in dfc.columns if c not in [id_col, target_col]]
+            exog_fold = test_fold.drop(columns=[target_col]) if len(exog_cols) > 0 else None
+            H_fold = len(test_dates)
+            y_true_by_s = {s: test_fold.loc[test_fold[id_col] == s, target_col].values for s in eval_series_list}
+            y_train_by_s = {s: train_fold.loc[train_fold[id_col] == s, target_col].values for s in eval_series_list}
+
+        precomputed_folds.append({
+            "train_fold": train_fold,
+            "exog_fold": exog_fold,
+            "H_fold": H_fold,
+            "y_true_by_s": y_true_by_s,
+            "y_train_by_s": y_train_by_s,
+        })
+
+    # Cache leak-free per-fold feature matrices across trials sharing preprocessing specs.
+    has_fold_cache = hasattr(model, "_prepare_fold") and hasattr(model, "_fit_prepared")
+    fold_cache = _LRUFoldCache(max_entries=max(len(precomputed_folds) * 4, 64)) if has_fold_cache else None
+
     def objective(trial: optuna.Trial) -> float:
         params = {name: suggest_fn(trial) for name, suggest_fn in param_space.items()}
 
@@ -517,46 +728,39 @@ def optuna_tune_multi(
             else:
                 model_.model.set_params(**base_model_params)
 
+        prep_key = _model_prep_key(model_) if has_fold_cache else None
         cv_scores = []
 
-        for step_idx, (ref_train_idx, ref_test_idx) in enumerate(tscv.split(ref_df)):
-            if is_wide:
-                train_fold = dfc.iloc[ref_train_idx]
-                test_fold = dfc.iloc[ref_test_idx]
-                exog_cols = [c for c in dfc.columns if c not in series_ids]
-                exog_fold = test_fold[exog_cols] if len(exog_cols) > 0 else None
-                H_fold = len(ref_test_idx)
+        for step_idx, fold_info in enumerate(precomputed_folds):
+            train_fold = fold_info["train_fold"]
+            exog_fold = fold_info["exog_fold"]
+            H_fold = fold_info["H_fold"]
+
+            if has_fold_cache:
+                bundle = fold_cache.get(prep_key, step_idx)
+                if bundle is None:
+                    prep_model = model_.copy()
+                    bundle = prep_model._prepare_fold(train_fold, exog_fold)
+                    fold_cache.put(prep_key, step_idx, bundle)
+                fold_model = model_.copy()
+                fold_model._fit_prepared(bundle)
+                fc_dict = fold_model.forecast(H=H_fold, exog=bundle["prepared_exog"], _prepared_exog=True)
             else:
-                cutoff_date = ref_df.index[ref_train_idx[-1]]
-                test_dates = ref_df.index[ref_test_idx]
-
-                train_fold = dfc[dfc.index <= cutoff_date]
-                test_fold = dfc[(dfc.index > cutoff_date) & (dfc.index <= test_dates[-1])]
-
-                exog_cols = [c for c in dfc.columns if c not in [id_col, target_col]]
-                exog_fold = test_fold.drop(columns=[target_col]) if len(exog_cols) > 0 else None
-                H_fold = len(test_dates)
-
-            model_.fit(train_fold)
-            fc_dict = model_.forecast(H=H_fold, exog=exog_fold)
+                fold_model = model_.copy()
+                fold_model.fit(train_fold)
+                fc_dict = fold_model.forecast(H=H_fold, exog=exog_fold)
 
             fold_series_scores = []
             for s in eval_series_list:
-                if is_wide:
-                    y_true_s = test_fold[s].values
-                    y_pred_s = fc_dict[s][:len(y_true_s)]
-                    y_train_s = train_fold[s].values
-                else:
-                    s_test_df = test_fold[test_fold[id_col] == s]
-                    y_true_s = s_test_df[target_col].values
-                    y_pred_s = fc_dict[s][:len(y_true_s)]
-                    if not transform_back and hasattr(model_, "transform_meta"):
-                        scaler = model_.transform_meta.get(s, {}).get("scaler", None)
-                        if scaler is not None:
-                            y_true_s = scaler.transform(y_true_s.reshape(-1, 1)).flatten()
-                            y_pred_s = scaler.transform(y_pred_s.reshape(-1, 1)).flatten()
-                    s_train_df = train_fold[train_fold[id_col] == s]
-                    y_train_s = s_train_df[target_col].values
+                y_true_s = fold_info["y_true_by_s"][s]
+                y_pred_s = fc_dict[s][:len(y_true_s)]
+                y_train_s = fold_info["y_train_by_s"][s]
+
+                if not is_wide and not transform_back and hasattr(fold_model, "transform_meta"):
+                    scaler = fold_model.transform_meta.get(s, {}).get("scaler", None)
+                    if scaler is not None:
+                        y_true_s = scaler.transform(y_true_s.reshape(-1, 1)).flatten()
+                        y_pred_s = scaler.transform(y_pred_s.reshape(-1, 1)).flatten()
 
                 if eval_metric.__name__ in ("MASE", "SMAE", "SRMSE", "RMSSE"):
                     score_s = eval_metric(y_true_s, y_pred_s, y_train_s)
@@ -648,6 +852,7 @@ def forward_feature_selection(
     improve_rate_threshold: float = 0.0,
     warm_up_steps: int = 10,
     verbose: bool = False,
+    n_jobs: int = 1,
 ):
     """
     Forward stepwise feature selection for `ml_forecaster` models.
@@ -690,6 +895,8 @@ def forward_feature_selection(
         Number of CV folds to evaluate before pruning candidates that perform worse than the current best score. This allows the function to gather enough performance data for reliable pruning decisions.
     verbose : bool, default False
         Print a message each time a candidate is accepted.
+    n_jobs : int, default 1
+        Number of parallel workers across CV folds (``-1`` uses all available CPU cores). When ``n_jobs != 1`` and multiple folds exist, folds execute concurrently without mid-fold median pruning.
  
     Returns
     -------
@@ -743,32 +950,31 @@ def forward_feature_selection(
         return improvement_rate > improve_rate_threshold
  
     tscv = SplitTimeSeries(n_splits=cv_split, test_size=H, step_size=_step_size)
+    splits = list(tscv.split(df_work))
 
     step_score_tracker = {idx: [] for idx in range(cv_split)}
 
     def _validate(m, df_test, ref_score=None):
-        """Fit-and-score one candidate model via manual cross-validation with early pruning."""
-        cv_scores = []
-
+        """Fit-and-score one candidate model via CV (parallel folds when n_jobs != 1, or sequential with median pruning)."""
         if m.get_name() == "ms_arr":
             m.coeffs = None
             m.stds = None
-        
+
         target_col = getattr(m, "target_col", None)
         if target_col is None and hasattr(m, "models"):
             target_col = list(m.models.values())[0].target_col
 
-        for step_idx, (train_idx, test_idx) in enumerate(tscv.split(df_test)):
+        def _score_fold(fold_model, train_idx, test_idx):
             train, test = df_test.iloc[train_idx], df_test.iloc[test_idx]
             x_test = test.drop(columns=[target_col], errors="ignore")
             y_test = np.array(test[target_col])
 
-            m.fit(train)
+            fold_model.fit(train)
             exog_t = x_test if x_test.shape[1] > 0 else None
-            y_pred = m.forecast(H=len(test), exog=exog_t)
+            y_pred = fold_model.forecast(H=len(test), exog=exog_t)
 
             if isinstance(y_pred, pd.DataFrame):
-                if m.get_name() == "pesh" and "pesh" in y_pred.columns:
+                if fold_model.get_name() == "pesh" and "pesh" in y_pred.columns:
                     y_pred = y_pred["pesh"].values
                 elif target_col in y_pred.columns:
                     y_pred = y_pred[target_col].values
@@ -776,21 +982,37 @@ def forward_feature_selection(
                     y_pred = y_pred.iloc[:, -1].values
 
             if metric.__name__ in ("MASE", "SMAE", "SRMSE", "RMSSE"):
-                score = metric(y_test, y_pred, train[target_col])
-            else:
-                score = metric(y_test, y_pred)
+                return metric(y_test, y_pred, train[target_col])
+            return metric(y_test, y_pred)
+
+        if len(splits) > 1 and _resolve_n_jobs(n_jobs) > 1:
+            prefer = "threads" if _prefer_threads_for_model(m) else "processes"
+
+            def _run_one(split_pair):
+                train_idx, test_idx = split_pair
+                fold_model = m.copy()
+                # Prevent outer fold parallelism from multiplying inner tree/ensemble threads.
+                _cap_model_inner_threads(fold_model)
+                return _score_fold(fold_model, train_idx, test_idx)
+
+            cv_scores = _run_parallel(_run_one, splits, n_jobs=n_jobs, prefer=prefer)
+            return float(np.mean(cv_scores))
+
+        cv_scores = []
+        for step_idx, (train_idx, test_idx) in enumerate(splits):
+            score = _score_fold(m, train_idx, test_idx)
             cv_scores.append(score)
 
             current_mean = np.mean(cv_scores)
             step_score_tracker[step_idx].append(current_mean)
-            
+
             if ref_score is not None and ref_score != float('inf'):
                 if (step_idx + 1) >= warm_up_steps:
                     if len(step_score_tracker[step_idx]) > warm_up_steps:  # Ensure we have enough data points to calculate a reliable median
                         if current_mean > np.median(step_score_tracker[step_idx][:-1]):
                             return float('inf')
 
-        return np.mean(cv_scores)
+        return float(np.mean(cv_scores))
  
     def _make_candidate_model(lags, transforms, active_exogs):
         """Return a deep copy of the base model configured with the given lags and transforms."""
@@ -913,6 +1135,7 @@ def backward_feature_selection(
     candidate_features: Optional[List[str]] = None,
     transformations: Optional[List] = None,
     verbose=False,
+    n_jobs: int = 1,
 ):
     """
     Backward stepwise feature selection for `ml_forecaster` models.
@@ -945,6 +1168,8 @@ def backward_feature_selection(
         Lag-transform objects that start in the model and are tested for removal (e.g. `[rolling_mean(3, 1), expanding_std(1)]`).  If `None`, transform removal is skipped.
     verbose : bool, default False
         Print a message each time a feature is removed.
+    n_jobs : int, default 1
+        Number of parallel workers passed to ``cross_validate`` across CV folds (``-1`` uses all available CPU cores).
 
     Returns
     -------
@@ -1013,6 +1238,7 @@ def backward_feature_selection(
             test_size=H,
             metrics=metrics,
             step_size=_step_size,
+            n_jobs=n_jobs,
         )
         result_df = m.cv_summary
         return result_df["overall_score"].tolist()
@@ -1737,6 +1963,9 @@ def optuna_feature_selection(
 
     # ── 4. Pruning state machine & decision engine ───────────────────────────
     tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
+    splits = list(tscv.split(df))
+    has_fold_cache = hasattr(model, "_prepare_fold") and hasattr(model, "_fit_prepared")
+    fold_cache = _LRUFoldCache(max_entries=max(len(splits) * 8, 96)) if has_fold_cache else None
 
     state = {
         "round": 0,
@@ -1933,29 +2162,68 @@ def optuna_feature_selection(
         cv_scores = []
         fold_imps = []
         metric_name = getattr(eval_metric, "__name__", "")
+        prep_key = (tuple(cur_exogs), _model_prep_key(model_template)) if has_fold_cache else None
 
-        for step_idx, (train_idx, test_idx) in enumerate(tscv.split(df_)):
+        for step_idx, (train_idx, test_idx) in enumerate(splits):
             train = df_.iloc[train_idx]
             test = df_.iloc[test_idx]
-
-            if use_shadow:
-                fold_seed = (None if random_state is None else (random_state + trial.number * 1009 + step_idx))
-                fold_rng = np.random.default_rng(fold_seed)
-                train, test = _attach_shadow_features(train, test, cur_exogs, fold_rng)
 
             y_true = test[target_col].values
             if is_direct:
                 y_true = y_true[eval_indices]
-                exog_t = test.drop(columns=[target_col]) if (model_template.future_exog is not None and test.shape[1] > 1) else None
+                exog_t_base = test.drop(columns=[target_col]) if (model_template.future_exog is not None and test.shape[1] > 1) else None
             else:
-                exog_t = test.drop(columns=[target_col]) if test.shape[1] > 1 else None
+                exog_t_base = test.drop(columns=[target_col]) if test.shape[1] > 1 else None
 
-            # Clone unfitted template per fold to prevent box_cox lambda / CatBoost state leakage across folds
             fold_model = model_template.copy()
-            fold_model.fit(train)
+            used_bundle = False
+            if has_fold_cache and not use_shadow:
+                # Pareto mode or frozen phase: reuse exact cached fold preprocessing & feature matrix.
+                bundle = fold_cache.get(prep_key, step_idx)
+                if bundle is None:
+                    prep_model = model_template.copy()
+                    bundle = prep_model._prepare_fold(train, exog_t_base)
+                    fold_cache.put(prep_key, step_idx, bundle)
+                fold_model._fit_prepared(bundle)
+                used_bundle = True
+            elif has_fold_cache and use_shadow and not is_direct:
+                # Shadow mode on ml_forecaster: cache clean base matrix and inject trial/fold random noise columns fast.
+                fold_seed = (None if random_state is None else (random_state + trial.number * 1009 + step_idx))
+                fold_rng = np.random.default_rng(fold_seed)
+                base_bundle = fold_cache.get(prep_key, step_idx)
+                if base_bundle is None:
+                    prep_model = model_template.copy()
+                    base_bundle = prep_model._prepare_fold(train, exog_t_base)
+                    fold_cache.put(prep_key, step_idx, base_bundle)
+                shadow_bundle = _attach_shadow_to_bundle(
+                    base_bundle, train, test, cur_exogs, shadow_cols, target_col, fold_rng
+                )
+                if shadow_bundle is not None:
+                    bundle = shadow_bundle
+                    fold_model._fit_prepared(bundle)
+                    used_bundle = True
+                else:
+                    fold_rng_fb = np.random.default_rng(fold_seed)
+                    train, test = _attach_shadow_features(train, test, cur_exogs, fold_rng_fb)
+                    exog_t = test.drop(columns=[target_col]) if test.shape[1] > 1 else None
+                    fold_model.fit(train)
+            else:
+                if use_shadow:
+                    fold_seed = (None if random_state is None else (random_state + trial.number * 1009 + step_idx))
+                    fold_rng = np.random.default_rng(fold_seed)
+                    train, test = _attach_shadow_features(train, test, cur_exogs, fold_rng)
+                if is_direct:
+                    exog_t = test.drop(columns=[target_col]) if (model_template.future_exog is not None and test.shape[1] > 1) else None
+                else:
+                    exog_t = test.drop(columns=[target_col]) if test.shape[1] > 1 else None
+                fold_model.fit(train)
+
             if extract_imp:
                 fold_imps.append(_extract_fold_importances(fold_model, active_cat_vars, active_non_cat_exogs))
-            y_pred = fold_model.forecast(H=len(test), exog=exog_t)
+            if used_bundle:
+                y_pred = fold_model.forecast(H=len(test), exog=bundle["prepared_exog"], _prepared_exog=True)
+            else:
+                y_pred = fold_model.forecast(H=len(test), exog=exog_t)
 
             if eval_horizons is not None:
                 y_true = y_true[eval_horizons - 1:]
@@ -2186,6 +2454,12 @@ def optuna_feature_selection(
         state["round"] += 1
         state["round_records"] = []
         state["round_target"] = prune_interval
+        if fold_cache is not None:
+            # Keep both active and rollback checkpoint feature groups warm; evict older rounds.
+            allowed = {tuple(c for c in all_df_exog if c in permanent_df_exog or c in set(state["active_keys"]))}
+            if state.get("accepted_keys") is not None:
+                allowed.add(tuple(c for c in all_df_exog if c in permanent_df_exog or c in set(state["accepted_keys"])))
+            fold_cache.retain_exog_sets(allowed)
 
     # ── 7. Run Optuna study & finalize outputs ───────────────────────────────
     optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -3497,6 +3771,9 @@ def optuna_feature_selection_multi(
         })
 
     # ── 5. Optuna objective & CV loop ────────────────────────────────────────
+    has_fold_cache = hasattr(model, "_prepare_fold") and hasattr(model, "_fit_prepared")
+    fold_cache = _LRUFoldCache(max_entries=max(len(precomputed_folds) * 8, 96)) if has_fold_cache else None
+
     def objective(trial: optuna.Trial) -> float:
         params = {name: suggest_fn(trial) for name, suggest_fn in param_space.items()}
         forecaster_params = {k: v for k, v in params.items() if k in _forecaster_keys}
@@ -3565,6 +3842,7 @@ def optuna_feature_selection_multi(
 
         cv_scores = []
         fold_imps = []
+        prep_key = (tuple(cur_exogs), _model_prep_key(model_template)) if has_fold_cache else None
 
         for step_idx, fold_info in enumerate(precomputed_folds):
             train_fold = df_.iloc[fold_info["train_idx"]]
@@ -3583,10 +3861,22 @@ def optuna_feature_selection_multi(
                 exog_fold = test_fold.drop(columns=[target_col]) if exog_cols_fold else None
 
             fold_model = model_template.copy()
-            fold_model.fit(train_fold)
-            if extract_imp:
-                fold_imps.append(_extract_fold_importances(fold_model, active_cat_vars, active_non_cat_exogs))
-            fc_dict = fold_model.forecast(H=fold_info["H_fold"], exog=exog_fold)
+            if has_fold_cache and not use_shadow:
+                # Reuse cached multi-series fold feature matrix in Pareto mode and post-freeze tuning.
+                bundle = fold_cache.get(prep_key, step_idx)
+                if bundle is None:
+                    prep_model = model_template.copy()
+                    bundle = prep_model._prepare_fold(train_fold, exog_fold)
+                    fold_cache.put(prep_key, step_idx, bundle)
+                fold_model._fit_prepared(bundle)
+                if extract_imp:
+                    fold_imps.append(_extract_fold_importances(fold_model, active_cat_vars, active_non_cat_exogs))
+                fc_dict = fold_model.forecast(H=fold_info["H_fold"], exog=bundle["prepared_exog"], _prepared_exog=True)
+            else:
+                fold_model.fit(train_fold)
+                if extract_imp:
+                    fold_imps.append(_extract_fold_importances(fold_model, active_cat_vars, active_non_cat_exogs))
+                fc_dict = fold_model.forecast(H=fold_info["H_fold"], exog=exog_fold)
 
             fold_series_scores = []
             metric_name = getattr(eval_metric, "__name__", "")
@@ -3830,6 +4120,12 @@ def optuna_feature_selection_multi(
         state["round"] += 1
         state["round_records"] = []
         state["round_target"] = prune_interval
+        if fold_cache is not None:
+            # Keep active and accepted rollback exog groups warm across pruning rounds.
+            allowed = {tuple(_active_components(state["active_keys"])[0])}
+            if state.get("accepted_keys") is not None:
+                allowed.add(tuple(_active_components(state["accepted_keys"])[0]))
+            fold_cache.retain_exog_sets(allowed)
 
     # ── 7. Run Optuna study & finalize outputs ───────────────────────────────
     optuna.logging.set_verbosity(optuna.logging.WARNING)

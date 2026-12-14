@@ -10,7 +10,7 @@ import copy
 from ..transformations import (box_cox_transform, back_box_cox_transform,
                                       rolling_quantile,
                         expanding_mean, expanding_std, expanding_quantile)
-from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff
+from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff, _run_parallel, _prefer_threads_for_model, _resolve_n_jobs
 from ..model_selection import SplitTimeSeries
 from ..statstools import lr_trend_model, forecast_trend
 # dot not show warnings
@@ -959,6 +959,7 @@ class ms_var:
         step_size: Optional[int] = None,
         n_iter: int = 1,
         h_split_point: Optional[int] = None,
+        n_jobs: int = 1,
     ) -> pd.DataFrame:
         """
         Expanding-window cross-validation evaluated across all target variables.
@@ -980,6 +981,9 @@ class ms_var:
             Number of EM iterations for each fold. Default is 1.
         h_split_point : int, optional
             Point to split the test set for separate evaluation. Default is None.
+        n_jobs : int, default 1
+            Number of parallel workers across independent CV folds (``-1`` uses all CPUs).
+            Uses threads because the Rust MS-VAR EM kernel releases the GIL.
 
         Returns
         -------
@@ -991,31 +995,36 @@ class ms_var:
         self.iter = n_iter
 
         tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
+        splits = list(tscv.split(df))
         if not isinstance(metrics, (list, tuple)):
             metrics = [metrics]
         metric_names = [getattr(m, "__name__", m.__class__.__name__) for m in metrics]
-        rows = []
         fold_scores = {mname: {col: [] for col in self.target_cols} for mname in metric_names}
         if h_split_point is not None and isinstance(h_split_point, int):
             fold_scores_p1 = {mname: {col: [] for col in self.target_cols} for mname in metric_names}
             fold_scores_p2 = {mname: {col: [] for col in self.target_cols} for mname in metric_names}
 
-        for fold, (train_index, test_index) in enumerate(tscv.split(df)):
+        def _run_fold(fold_args, fold_model):
+            fold, train_index, test_index = fold_args
             train, test = df.iloc[train_index], df.iloc[test_index]
             cutoff = train.index[-1]
             x_test = test.drop(columns=self.target_cols)
             exog_t = x_test if x_test.shape[1] > 0 else None
 
-            self.fit(train)
-            all_forecasts = self.forecast(test_size, exog_t)
+            fold_model.fit(train)
+            all_forecasts = fold_model.forecast(test_size, exog_t)
 
+            fold_rows = []
+            col_scores = {}
+            col_scores_p1 = {}
+            col_scores_p2 = {}
             for col in self.target_cols:
                 y_true = np.asarray(test[col].values)
                 y_pred = np.asarray(all_forecasts[col][:len(y_true)])
                 y_train = np.asarray(train[col].values)
 
                 for h_idx, (yt, yp) in enumerate(zip(y_true, y_pred)):
-                    rows.append({
+                    fold_rows.append({
                         "fold": fold + 1,
                         "target": col,
                         "cutoff_date": cutoff,
@@ -1024,12 +1033,17 @@ class ms_var:
                         "y_pred": yp,
                     })
 
+                col_scores[col] = []
+                if h_split_point is not None and isinstance(h_split_point, int):
+                    col_scores_p1[col] = []
+                    col_scores_p2[col] = []
+
                 for mfunc, mname in zip(metrics, metric_names):
                     if mname in ["MASE", "SMAE", "SRMSE", "RMSSE"]:
                         score = mfunc(y_true, y_pred, y_train)
                     else:
                         score = mfunc(y_true, y_pred)
-                    fold_scores[mname][col].append(score)
+                    col_scores[col].append(score)
 
                     if h_split_point is not None and isinstance(h_split_point, int):
                         y_t1, y_t2 = y_true[:h_split_point], y_true[h_split_point:]
@@ -1040,6 +1054,33 @@ class ms_var:
                         else:
                             s1 = mfunc(y_t1, y_p1)
                             s2 = mfunc(y_t2, y_p2)
+                        col_scores_p1[col].append(s1)
+                        col_scores_p2[col].append(s2)
+
+            return fold_rows, col_scores, col_scores_p1, col_scores_p2, fold_model
+
+        fold_items = [(fold, tr_i, te_i) for fold, (tr_i, te_i) in enumerate(splits)]
+        if _resolve_n_jobs(n_jobs) <= 1 or len(fold_items) <= 1:
+            fold_outputs = [_run_fold(item, self) for item in fold_items]
+        else:
+            template = copy.deepcopy(self)
+            prefer = "threads" if _prefer_threads_for_model(self) else "processes"
+            fold_outputs = _run_parallel(
+                lambda item: _run_fold(item, copy.deepcopy(template)),
+                fold_items,
+                n_jobs=n_jobs,
+                prefer=prefer,
+            )
+            self.__dict__.update(fold_outputs[-1][4].__dict__)
+
+        rows = []
+        for fold_rows, col_scores, col_scores_p1, col_scores_p2, _ in fold_outputs:
+            rows.extend(fold_rows)
+            for col in self.target_cols:
+                for mname, sc in zip(metric_names, col_scores[col]):
+                    fold_scores[mname][col].append(sc)
+                if h_split_point is not None and isinstance(h_split_point, int):
+                    for mname, s1, s2 in zip(metric_names, col_scores_p1[col], col_scores_p2[col]):
                         fold_scores_p1[mname][col].append(s1)
                         fold_scores_p2[mname][col].append(s2)
 

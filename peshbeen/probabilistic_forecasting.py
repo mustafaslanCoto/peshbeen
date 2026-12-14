@@ -9,6 +9,7 @@ from typing import List, Dict, Optional, Callable, Tuple, Any, Union
 import numpy as np
 import pandas as pd
 from .model_selection import SplitTimeSeries
+from .helpers import _run_parallel, _cap_model_inner_threads, _prefer_threads_for_model, _resolve_n_jobs
 from scipy.stats import gaussian_kde, norm
 import copy
 
@@ -25,6 +26,7 @@ class prob_forecasts:
         random_state: int = 42,
         n_iter: Union[int, None] = None,
         verbose: bool = False,
+        n_jobs: int = 1,
     ):
         """
         Parameters
@@ -43,6 +45,8 @@ class prob_forecasts:
             Number of EM iterations during calibration (relevant for ms_arr).
         verbose : bool, default False
             Print progress during calibration.
+        n_jobs : int, default 1
+            Number of parallel workers for calibration folds (``-1`` uses all CPUs).
         """
         self.model = model
         self.n_calib = n_calibration
@@ -52,6 +56,7 @@ class prob_forecasts:
         self.step_size = step_size
         self.verbose = verbose
         self.n_iter = n_iter
+        self.n_jobs = n_jobs
         self._rng = np.random.default_rng(seed=random_state)
         self._random_state = random_state
         if hasattr(self.model, "get_name") and self.model.get_name() == "pesh":
@@ -62,10 +67,9 @@ class prob_forecasts:
     def _compute_residuals(self, df: pd.DataFrame) -> None:
         """Run calibration-window cross-validation or in-sample residual extraction."""
         if hasattr(self.model, "N") and hasattr(self.model, "iter"):
-            if not self.model.is_fitted:
+            if not getattr(self.model, "is_fitted", False):
                 self.model.fit(df)
-                self.model.iter = self.n_iter
-            else:
+            if self.n_iter is not None:
                 self.model.iter = self.n_iter
 
         if self.n_calib is not None:
@@ -73,27 +77,47 @@ class prob_forecasts:
                 n_splits=self.n_calib, test_size=self.H,
                 step_size=self.step_size,
             )
-            c_actuals, c_forecasts = [], []
+            splits = list(tscv.split(df))
+            is_pesh_mod = hasattr(self.model, "get_name") and self.model.get_name() == "pesh"
 
-            for fold, (train_idx, test_idx) in enumerate(tscv.split(df)):
+            def _run_calib_fold(item, fold_model):
+                fold, train_idx, test_idx = item
                 train, test = df.iloc[train_idx], df.iloc[test_idx]
                 x_test = test.drop(columns=[self.pesh]) if self.pesh in test.columns else test
                 y_test = np.array(test[self.pesh]) if self.pesh in test.columns else np.array(test.iloc[:, 0])
-
                 exog_t = x_test if x_test.shape[1] > 0 else None
 
-                self.model.fit(train)
-
-                if hasattr(self.model, "get_name") and self.model.get_name() == "pesh":
-                    y_hat = self.model.forecast(self.H, exog_t)[self.pesh].values
+                fold_model.fit(train)
+                if is_pesh_mod:
+                    y_hat = fold_model.forecast(self.H, exog_t)[self.pesh].values
                 else:
-                    y_hat = self.model.forecast(self.H, exog_t)
+                    y_hat = fold_model.forecast(self.H, exog_t)
+                return fold, y_test, y_hat
 
-                c_actuals.append(y_test)
-                c_forecasts.append(y_hat)
-
+            fold_items = [(fold, tr_i, te_i) for fold, (tr_i, te_i) in enumerate(splits)]
+            if _resolve_n_jobs(self.n_jobs) <= 1 or len(fold_items) <= 1:
+                results = []
+                for item in fold_items:
+                    res = _run_calib_fold(item, self.model)
+                    if self.verbose:
+                        print(f"Calibration fold {res[0] + 1}/{self.n_calib} complete.")
+                    results.append(res)
+            else:
+                # Clone and cap inner threads per calibration worker to avoid contention
+                template = copy.deepcopy(self.model)
+                _cap_model_inner_threads(template)
+                prefer = "threads" if _prefer_threads_for_model(template) else "processes"
+                results = _run_parallel(
+                    lambda item: _run_calib_fold(item, copy.deepcopy(template)),
+                    fold_items,
+                    n_jobs=self.n_jobs,
+                    prefer=prefer,
+                )
                 if self.verbose:
-                    print(f"Calibration fold {fold + 1}/{self.n_calib} complete.")
+                    print(f"Completed {self.n_calib} calibration folds in parallel (n_jobs={self.n_jobs}).")
+
+            c_actuals = [r[1] for r in results]
+            c_forecasts = [r[2] for r in results]
 
             self.c_actuals = np.column_stack(c_actuals)    # H x n_calib
             self.c_forecasts = np.column_stack(c_forecasts)  # H x n_calib
@@ -356,6 +380,7 @@ class mv_prob_forecasts:
         random_state: int = 42,
         n_iter: Optional[int] = None,
         verbose: bool = False,
+        n_jobs: int = 1,
     ):
         self.model = model
         self.H = H
@@ -365,6 +390,7 @@ class mv_prob_forecasts:
         self.step_size = step_size
         self.verbose = verbose
         self.n_iter = n_iter
+        self.n_jobs = n_jobs
         self.random_state = random_state
         self._rng = np.random.default_rng(seed=random_state)
         self.series_ids = list(model.target_cols)
@@ -378,9 +404,7 @@ class mv_prob_forecasts:
         if hasattr(self.model, "N") and hasattr(self.model, "iter"):
             if not getattr(self.model, "is_fitted", False):
                 self.model.fit(dfc)
-                if self.n_iter is not None:
-                    self.model.iter = self.n_iter
-            elif self.n_iter is not None:
+            if self.n_iter is not None:
                 self.model.iter = self.n_iter
 
         if self.n_calib is not None:
@@ -388,24 +412,48 @@ class mv_prob_forecasts:
                 n_splits=self.n_calib, test_size=self.H,
                 step_size=self.step_size,
             )
+            splits = list(tscv.split(dfc))
             fold_residuals = {s: [] for s in series_ids}
 
-            for fold, (train_idx, test_idx) in enumerate(tscv.split(dfc)):
+            def _run_mv_calib_fold(item, fold_model):
+                fold, train_idx, test_idx = item
                 train, test = dfc.iloc[train_idx], dfc.iloc[test_idx]
                 x_test = test.drop(columns=series_ids)
                 exog_t = x_test if x_test.shape[1] > 0 else None
 
-                self.model.fit(train)
-                fc_dict = self.model.forecast(self.H, exog=exog_t)
-
+                fold_model.fit(train)
+                fc_dict = fold_model.forecast(self.H, exog=exog_t)
+                res_s = {}
                 for s in series_ids:
                     y_true_s = test[s].values
                     y_pred_s = fc_dict[s][:len(y_true_s)]
-                    resid_fold_s = y_true_s - y_pred_s
-                    fold_residuals[s].append(resid_fold_s)
+                    res_s[s] = y_true_s - y_pred_s
+                return fold, res_s
 
+            fold_items = [(fold, tr_i, te_i) for fold, (tr_i, te_i) in enumerate(splits)]
+            if _resolve_n_jobs(self.n_jobs) <= 1 or len(fold_items) <= 1:
+                results = []
+                for item in fold_items:
+                    res = _run_mv_calib_fold(item, self.model)
+                    if self.verbose:
+                        print(f"Calibration fold {res[0] + 1}/{self.n_calib} complete.")
+                    results.append(res)
+            else:
+                template = copy.deepcopy(self.model)
+                _cap_model_inner_threads(template)
+                prefer = "threads" if _prefer_threads_for_model(template) else "processes"
+                results = _run_parallel(
+                    lambda item: _run_mv_calib_fold(item, copy.deepcopy(template)),
+                    fold_items,
+                    n_jobs=self.n_jobs,
+                    prefer=prefer,
+                )
                 if self.verbose:
-                    print(f"Calibration fold {fold + 1}/{self.n_calib} complete.")
+                    print(f"Completed {self.n_calib} calibration folds in parallel (n_jobs={self.n_jobs}).")
+
+            for _, res_s in results:
+                for s in series_ids:
+                    fold_residuals[s].append(res_s[s])
 
             self.resid = {s: np.column_stack(fold_residuals[s]) for s in series_ids}
             self.non_conform = {s: np.abs(self.resid[s]) for s in series_ids}
@@ -815,6 +863,7 @@ class multi_prob_forecasts:
         ref_series_id: Optional[str] = None,
         random_state: int = 42,
         verbose: bool = False,
+        n_jobs: int = 1,
     ):
         self.model = model
         self.H = H
@@ -825,6 +874,7 @@ class multi_prob_forecasts:
         self.ref_series_id = ref_series_id
         self.verbose = verbose
         self.random_state = random_state
+        self.n_jobs = n_jobs
         self._rng = np.random.default_rng(seed=random_state)
         self.id_col = model.id_col
         self.target_col = model.target_col
@@ -842,31 +892,55 @@ class multi_prob_forecasts:
             ref_df = dfc[dfc[self.id_col] == ref_id]
 
             tscv = SplitTimeSeries(n_splits=self.n_calib, test_size=self.H, step_size=self.step_size)
+            splits = list(tscv.split(ref_df))
             fold_residuals = {s: [] for s in series_ids}
             exog_cols = [c for c in dfc.columns if c not in [self.id_col, self.target_col]]
 
-            for fold, (ref_train_idx, ref_test_idx) in enumerate(tscv.split(ref_df)):
+            def _run_multi_calib_fold(item, fold_model):
+                fold, ref_train_idx, ref_test_idx = item
                 cutoff_date = ref_df.index[ref_train_idx[-1]]
                 test_dates = ref_df.index[ref_test_idx]
 
                 train_fold = dfc[dfc.index <= cutoff_date]
                 test_fold = dfc[(dfc.index > cutoff_date) & (dfc.index <= test_dates[-1])]
-
                 exog_fold = test_fold.drop(columns=[self.target_col]) if len(exog_cols) > 0 else None
 
-                self.model.fit(train_fold)
+                fold_model.fit(train_fold)
                 H_fold = len(test_dates)
-                fc_dict = self.model.forecast(H=H_fold, exog=exog_fold)
+                fc_dict = fold_model.forecast(H=H_fold, exog=exog_fold)
 
+                res_s = {}
                 for s in series_ids:
                     s_test = test_fold[test_fold[self.id_col] == s]
                     y_true_s = s_test[self.target_col].values
                     y_pred_s = fc_dict[s][:len(y_true_s)]
-                    resid_fold_s = y_true_s - y_pred_s
-                    fold_residuals[s].append(resid_fold_s)
+                    res_s[s] = y_true_s - y_pred_s
+                return fold, res_s
 
+            fold_items = [(fold, tr_i, te_i) for fold, (tr_i, te_i) in enumerate(splits)]
+            if _resolve_n_jobs(self.n_jobs) <= 1 or len(fold_items) <= 1:
+                results = []
+                for item in fold_items:
+                    res = _run_multi_calib_fold(item, self.model)
+                    if self.verbose:
+                        print(f"Calibration fold {res[0] + 1}/{self.n_calib} complete.")
+                    results.append(res)
+            else:
+                template = copy.deepcopy(self.model)
+                _cap_model_inner_threads(template)
+                prefer = "threads" if _prefer_threads_for_model(template) else "processes"
+                results = _run_parallel(
+                    lambda item: _run_multi_calib_fold(item, copy.deepcopy(template)),
+                    fold_items,
+                    n_jobs=self.n_jobs,
+                    prefer=prefer,
+                )
                 if self.verbose:
-                    print(f"Calibration fold {fold + 1}/{self.n_calib} complete.")
+                    print(f"Completed {self.n_calib} calibration folds in parallel (n_jobs={self.n_jobs}).")
+
+            for _, res_s in results:
+                for s in series_ids:
+                    fold_residuals[s].append(res_s[s])
 
             self.resid = {s: np.column_stack(fold_residuals[s]) for s in series_ids}
             self.non_conform = {s: np.abs(self.resid[s]) for s in series_ids}

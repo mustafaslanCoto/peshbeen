@@ -6,6 +6,7 @@ from typing import List, Dict, Optional, Callable, Union
 import numpy as np
 import pandas as pd
 from ..model_selection import SplitTimeSeries
+from ..helpers import _run_parallel, _cap_model_inner_threads, _prefer_threads_for_model, _resolve_n_jobs
 # dot not show warnings
 import warnings
 warnings.filterwarnings("ignore")
@@ -17,7 +18,8 @@ class pesh:
     def __init__(
         self,
         models: dict,
-        weighting_scheme: Optional[Dict[str, float]] = None
+        weighting_scheme: Optional[Dict[str, float]] = None,
+        n_jobs: int = 1,
         ) -> None:
 
         """
@@ -31,6 +33,10 @@ class pesh:
         weighting_scheme : dict | None, default None
             Optional dictionary specifying weights for each model's forecast. Default is None, which means equal weighting.
 
+        n_jobs : int, default 1
+            Number of parallel workers used when fitting and forecasting individual
+            member models (``-1`` uses all CPUs).
+
         Returns
         -------
         None
@@ -38,6 +44,7 @@ class pesh:
 
         self.models = models
         self.weighting_scheme = weighting_scheme
+        self.n_jobs = n_jobs
     # ─────────────────────────────────────────────────────────────────────────
     # FIT
     # ─────────────────────────────────────────────────────────────────────────
@@ -56,13 +63,27 @@ class pesh:
         """
 
         
-        if isinstance(df, dict):
-            for name, model in self.models.items():
-                if name in df:
-                    model.fit(df[name])
+        items = [
+            (name, model, df[name] if isinstance(df, dict) else df)
+            for name, model in self.models.items()
+            if (not isinstance(df, dict)) or (name in df)
+        ]
+        if _resolve_n_jobs(self.n_jobs) <= 1 or len(items) <= 1:
+            for _, model, d_in in items:
+                model.fit(d_in)
         else:
-            for model in self.models.values():
-                model.fit(df)
+            # Cap inner threads on member clones when fitting ensemble members concurrently
+            def _fit_member(item):
+                name, m_obj, d_in = item
+                m_clone = copy.deepcopy(m_obj)
+                _cap_model_inner_threads(m_clone)
+                m_clone.fit(d_in)
+                return name, m_clone
+
+            prefer = "threads" if _prefer_threads_for_model(self) else "processes"
+            fitted_pairs = _run_parallel(_fit_member, items, n_jobs=self.n_jobs, prefer=prefer)
+            for name, m_fitted in fitted_pairs:
+                self.models[name] = m_fitted
 
     def copy(self):
         return copy.deepcopy(self)
@@ -103,12 +124,26 @@ class pesh:
                     raise ValueError("The exogenous dataframe must have at least H rows.")
                 
         forecasts = {}
-        for name, model in self.models.items():
-            model_exog = exog.get(name) if isinstance(exog, dict) else exog
-            if model_exog is not None and model_exog.shape[1] > 0:
-                forecasts[name] = model.forecast(H=H, exog=model_exog)
-            else:
-                forecasts[name] = model.forecast(H=H)
+        items = [
+            (name, model, exog.get(name) if isinstance(exog, dict) else exog)
+            for name, model in self.models.items()
+        ]
+        if _resolve_n_jobs(self.n_jobs) <= 1 or len(items) <= 1:
+            for name, model, model_exog in items:
+                if model_exog is not None and model_exog.shape[1] > 0:
+                    forecasts[name] = model.forecast(H=H, exog=model_exog)
+                else:
+                    forecasts[name] = model.forecast(H=H)
+        else:
+            def _fc_member(item):
+                name, model, model_exog = item
+                if model_exog is not None and model_exog.shape[1] > 0:
+                    return name, model.forecast(H=H, exog=model_exog)
+                return name, model.forecast(H=H)
+
+            prefer = "threads" if _prefer_threads_for_model(self) else "processes"
+            for name, pred in _run_parallel(_fc_member, items, n_jobs=self.n_jobs, prefer=prefer):
+                forecasts[name] = pred
 
         # add mean of forecasts as final forecast add as as hybrid forecast to dictionary
         if self.weighting_scheme is not None:
@@ -134,7 +169,8 @@ class pesh:
         metric_to_opt: Optional[Callable] = None,
         weighting_scheme: Optional[Union[Dict[str, float], str]] = None,
         optimizer: str = "SLSQP",
-        h_split_point: Optional[int] = None
+        h_split_point: Optional[int] = None,
+        n_jobs: int = 1,
     ) -> pd.DataFrame:
         
         """
@@ -160,6 +196,8 @@ class pesh:
             Optimization method to use when weighting_scheme is set to "optimize". Passed to `scipy.optimize.minimize`. Refer to SciPy documentation for available methods.
         h_split_point : int, optional
             An optional integer to specify a split point for horizon-based performance evaluation. If provided, metrics will be calculated separately for forecasts with horizon <= h_split_point and > h_split_point, in addition to overall performance.
+        n_jobs : int, default 1
+            Number of parallel workers across independent CV folds (``-1`` uses all CPUs).
 
         Returns
         -------
@@ -172,38 +210,25 @@ class pesh:
         else:
             if len(metrics) == 0:
                 raise ValueError("At least one metric must be provided in the metrics list.")
-        cv_df_ = pd.DataFrame()
         self.forecast_res = {name: np.array([]) for name in self.models.keys()}
 
         tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
         target_col = list(self.models.values())[0].target_col
+        splits = list(tscv.split(df if not isinstance(df, dict) else df[list(self.models.keys())[0]]))
 
-        for idx, (train_index, test_index) in enumerate(tscv.split(df if not isinstance(df, dict) else df[list(self.models.keys())[0]])): # if df is a dict, use the first model's dataframe for splitting
-            train = df.iloc[train_index] if not isinstance(df, dict) else {name: df[name].iloc[train_index] for name in self.models.keys()}
-            test = df.iloc[test_index] if not isinstance(df, dict) else {name: df[name].iloc[test_index] for name in self.models.keys()}
-            x_test = test.drop(columns=target_col) if not isinstance(test, dict) else {name: test[name].drop(columns=target_col) for name in self.models.keys()}
-            y_test = test[target_col].to_numpy() if not isinstance(test, dict) else {name: test[name][target_col].to_numpy() for name in self.models.keys()}
+        def _run_fold(fold_args, fold_pesh):
+            idx, train_index, test_index = fold_args
+            train = df.iloc[train_index] if not isinstance(df, dict) else {name: df[name].iloc[train_index] for name in fold_pesh.models.keys()}
+            test = df.iloc[test_index] if not isinstance(df, dict) else {name: df[name].iloc[test_index] for name in fold_pesh.models.keys()}
+            x_test = test.drop(columns=target_col) if not isinstance(test, dict) else {name: test[name].drop(columns=target_col) for name in fold_pesh.models.keys()}
+            y_test = test[target_col].to_numpy() if not isinstance(test, dict) else {name: test[name][target_col].to_numpy() for name in fold_pesh.models.keys()}
 
-            if isinstance(train, dict):
-                for name, model in self.models.items():
-                    if name in train:
-                        model.fit(train[name])
-            else:
-                for model in self.models.values():
-                    model.fit(train)
-            
-            if isinstance(x_test, dict):
-                exog_test = x_test
-            else:
-                exog_test = x_test if x_test.shape[1] > 0 else None
+            fold_pesh.fit(train)
+            exog_test = x_test if isinstance(x_test, dict) else (x_test if x_test.shape[1] > 0 else None)
+            fold_forecasts = fold_pesh.forecast(H=test_size, exog=exog_test)
 
-            fold_forecasts = self.forecast(H=test_size, exog=exog_test)
-
-            for name in self.models.keys():
-                self.forecast_res[name] = np.concatenate([self.forecast_res[name], fold_forecasts[name]])
-
-            test_df = test if not isinstance(test, dict) else test[list(self.models.keys())[0]]
-            y_true_arr = y_test if not isinstance(y_test, dict) else y_test[list(self.models.keys())[0]]
+            test_df = test if not isinstance(test, dict) else test[list(fold_pesh.models.keys())[0]]
+            y_true_arr = y_test if not isinstance(y_test, dict) else y_test[list(fold_pesh.models.keys())[0]]
 
             split_results = {
                 "cutoff": np.repeat(test_df.index[0], len(test_df)),
@@ -212,8 +237,35 @@ class pesh:
                 "horizon": np.arange(1, len(test_df) + 1),
                 "y_true": y_true_arr,
             }
-            split_results.update(fold_forecasts)
-            cv_df_ = pd.concat([cv_df_, pd.DataFrame(split_results)], ignore_index=True)
+            split_results.update({k: fold_forecasts[k] for k in fold_pesh.models.keys()})
+            return pd.DataFrame(split_results), {name: fold_forecasts[name].to_numpy() for name in fold_pesh.models.keys()}, fold_pesh
+
+        fold_items = [(idx, tr_i, te_i) for idx, (tr_i, te_i) in enumerate(splits)]
+        if _resolve_n_jobs(n_jobs) <= 1 or len(fold_items) <= 1:
+            fold_outputs = [_run_fold(item, self) for item in fold_items]
+        else:
+            # Cap inner threads on member models so fold workers do not oversubscribe CPUs
+            template = copy.deepcopy(self)
+            _cap_model_inner_threads(template)
+            prefer = "threads" if _prefer_threads_for_model(template) else "processes"
+            fold_outputs = _run_parallel(
+                lambda item: _run_fold(item, copy.deepcopy(template)),
+                fold_items,
+                n_jobs=n_jobs,
+                prefer=prefer,
+            )
+            self.models = fold_outputs[-1][2].models
+
+        cv_frames = []
+        per_model_parts = {name: [] for name in self.models.keys()}
+        for split_df, fc_dict, _ in fold_outputs:
+            cv_frames.append(split_df)
+            for name in self.models.keys():
+                per_model_parts[name].append(fc_dict[name])
+
+        for name in self.models.keys():
+            self.forecast_res[name] = np.concatenate(per_model_parts[name]) if per_model_parts[name] else np.array([])
+        cv_df_ = pd.concat(cv_frames, ignore_index=True) if cv_frames else pd.DataFrame()
 
         model_cols = list(self.models.keys())
         y_values = cv_df_["y_true"].to_numpy()

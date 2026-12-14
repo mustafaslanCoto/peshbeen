@@ -8,6 +8,10 @@
 # Generate conformal quantiles for future time steps
 from __future__ import annotations
 from typing import Union
+import os
+import pickle
+import contextlib
+import concurrent.futures
 import numpy as np
 import pandas as pd
 import peshbeen._core as _core
@@ -130,4 +134,136 @@ def invert_seasonal_diff(orig_data, diff_data, seasonal_period):
     orig_arr = np.ascontiguousarray(orig_data, dtype=np.float64)
     diff_arr = np.ascontiguousarray(diff_data, dtype=np.float64)
     return _core.invert_seasonal_diff_rs(orig_arr, diff_arr, int(seasonal_period))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Parallel execution helpers for cross_validate, calibration, and ensembles
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _resolve_n_jobs(n_jobs: int | None) -> int:
+    """
+    Resolve sklearn/joblib-style ``n_jobs`` into a positive worker count.
+
+    ``None``, ``0``, or ``1`` run sequentially (1 worker); negative values count
+    backwards from ``os.cpu_count()`` (e.g., ``-1`` uses all logical CPUs).
+    """
+    if n_jobs is None or int(n_jobs) == 0 or int(n_jobs) == 1:
+        return 1
+    n_int = int(n_jobs)
+    if n_int < 0:
+        cpus = os.cpu_count() or 1
+        return max(1, cpus + 1 + n_int)
+    return max(1, n_int)
+
+
+def _cap_model_inner_threads(model_obj) -> None:
+    """
+    Cap inner estimator thread counts to 1 on a worker-cloned model.
+
+    When outer folds, direct horizons, or ensemble members run in parallel,
+    leaving LGBM/XGB/CatBoost/OpenMP on all cores causes thread oversubscription
+    and severe contention.
+    """
+    if model_obj is None:
+        return
+
+    # Prevent nested parallelism in composite wrappers (e.g. pesh, ml_direct_forecaster)
+    if hasattr(model_obj, "models") and isinstance(model_obj.models, dict):
+        for sub_mod in model_obj.models.values():
+            _cap_model_inner_threads(sub_mod)
+    if hasattr(model_obj, "n_jobs"):
+        model_obj.n_jobs = 1
+
+    # Support either a peshbeen wrapper (having .model) or a raw sklearn/GBDT estimator.
+    est = getattr(model_obj, "model", model_obj)
+    if est is None:
+        return
+
+    # Unwrap sklearn meta-estimators (e.g. MultiOutputRegressor) to reach the base learner
+    inner_est = getattr(est, "estimator", est)
+    for target in (est, inner_est):
+        if target is None or not hasattr(target, "get_params") or not hasattr(target, "set_params"):
+            continue
+        try:
+            params = target.get_params(deep=False)
+        except Exception:
+            continue
+        for p_name in ("n_jobs", "nthread", "thread_count"):
+            if p_name in params:
+                cur_val = params[p_name]
+                if cur_val is None or (isinstance(cur_val, (int, np.integer)) and int(cur_val) != 1):
+                    try:
+                        target.set_params(**{p_name: 1})
+                    except Exception:
+                        pass
+
+
+def _prefer_threads_for_model(model_obj) -> bool:
+    """
+    Decide whether parallel workers should use threads (True) or processes (False).
+
+    Rust-backed models (ms_arr, ms_var, arima, auto_arima) and C++/OpenMP GBDTs
+    release the Python GIL, so threads give multi-core scaling with zero process
+    spawn or DataFrame pickling overhead. Pure-Python/SciPy models (ets, glm, var,
+    linear models) hold the GIL, so they benefit from OS processes instead.
+    """
+    try:
+        m_name = model_obj.get_name() if hasattr(model_obj, "get_name") else ""
+    except Exception:
+        m_name = ""
+
+    if m_name in ("ms_arr", "ms_var", "arima", "auto_arima"):
+        return True
+
+    # For pesh ensembles, use threads only if every member releases the GIL
+    if m_name == "pesh" and hasattr(model_obj, "models") and isinstance(model_obj.models, dict):
+        return bool(model_obj.models) and all(_prefer_threads_for_model(m) for m in model_obj.models.values())
+
+    gbdt_names = ("LGBMRegressor", "XGBRegressor", "CatBoostRegressor", "HistGradientBoostingRegressor")
+    est_name = getattr(model_obj, "base_estimator_name", None) or getattr(model_obj, "model_name", None)
+    if not est_name:
+        inner = getattr(model_obj, "model", model_obj)
+        inner = getattr(inner, "estimator", inner)
+        est_name = inner.__class__.__name__
+    return est_name in gbdt_names
+
+
+def _run_parallel(fn, items, n_jobs: int = 1, prefer: str = "threads") -> list:
+    """
+    Execute ``fn(item)`` over ``items`` in exact order using threads or processes.
+
+    - Fast path when resolved workers == 1 or len(items) <= 1 (zero overhead).
+    - Caps BLAS/OpenMP thread pools to 1 inside each parallel worker via
+      ``threadpoolctl`` to avoid oversubscription across numpy/scipy/sklearn.
+    - Transparently falls back to threads if process pickling fails (e.g. closures
+      or custom unpicklable estimators inside Jupyter/marimo).
+    """
+    items_list = list(items)
+    n_workers = _resolve_n_jobs(n_jobs)
+    if n_workers <= 1 or len(items_list) <= 1:
+        return [fn(item) for item in items_list]
+
+    max_workers = min(n_workers, len(items_list))
+    try:
+        from threadpoolctl import threadpool_limits
+    except Exception:
+        threadpool_limits = None
+
+    def _wrapped(item):
+        ctx = threadpool_limits(limits=1) if threadpool_limits is not None else contextlib.nullcontext()
+        with ctx:
+            return fn(item)
+
+    if prefer == "threads":
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            return list(executor.map(_wrapped, items_list))
+
+    try:
+        from joblib import Parallel, delayed
+        return Parallel(n_jobs=max_workers, prefer="processes")(
+            delayed(_wrapped)(item) for item in items_list
+        )
+    except (pickle.PicklingError, TypeError, AttributeError):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            return list(executor.map(_wrapped, items_list))
 

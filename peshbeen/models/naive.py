@@ -8,6 +8,7 @@ import pandas as pd
 import copy
 from ..transformations import (box_cox_transform, back_box_cox_transform)
 from ..model_selection import SplitTimeSeries
+from ..helpers import _run_parallel, _resolve_n_jobs
 # dot not show warnings
 import warnings
 warnings.filterwarnings("ignore")
@@ -232,6 +233,7 @@ class naive:
         metrics: List[Callable],
         step_size: int = 1,
         h_split_point: Optional[int] = None,
+        n_jobs: int = 1,
     ) -> Tuple[pd.DataFrame, pd.DataFrame]:
         """
         Run time-series cross-validation.
@@ -250,36 +252,39 @@ class naive:
             Step size to advance the test window each fold.
         h_split_point : int or None, default None
             Split the test window into two sub-horizons for separate short- and long-term evaluation.
+        n_jobs : int, default 1
+            Number of parallel workers across independent CV folds (``-1`` uses all CPUs).
  
         Returns
         -------
         overall_performance : pd.DataFrame and cv_predictions : pd.DataFrame
             Summary DataFrame with mean metric scores across folds, and (optionally) a fold-level DataFrame with true vs. predicted values for each fold.
         """
-        cv_df_ = pd.DataFrame()
         tscv = SplitTimeSeries(
             n_splits=cv_split, test_size=test_size, step_size=step_size
         )
+        splits = list(tscv.split(df))
         metrics_dict = {m.__name__: [] for m in metrics}
         if h_split_point is not None:
             metrics_dict1 = {m.__name__: [] for m in metrics}
             metrics_dict2 = {m.__name__: [] for m in metrics}
- 
-        for idx, (train_index, test_index) in enumerate(tscv.split(df)):
+
+        def _run_fold(fold_args, fold_model):
+            idx, train_index, test_index = fold_args
             train, test = df.iloc[train_index], df.iloc[test_index]
             x_test = test.drop(columns=[self.target_col])
             y_test = np.array(test[self.target_col])
- 
-            self.fit(train)
-            bb_forecast = np.array(self.forecast(test_size, x_test))
- 
-            for m in metrics:
-                if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]:
-                    eval_val = m(y_test, bb_forecast, train[self.target_col])
-                else:
-                    eval_val = m(y_test, bb_forecast)
-                metrics_dict[m.__name__].append(eval_val)
- 
+
+            fold_model.fit(train)
+            bb_forecast = np.array(fold_model.forecast(test_size, x_test))
+
+            m_vals = [
+                m(y_test, bb_forecast, train[self.target_col])
+                if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]
+                else m(y_test, bb_forecast)
+                for m in metrics
+            ]
+            m1_vals, m2_vals = [], []
             if h_split_point is not None and isinstance(h_split_point, int):
                 y_test_1, y_test_2 = y_test[:h_split_point], y_test[h_split_point:]
                 bb_forecast_1, bb_forecast_2 = (
@@ -287,23 +292,46 @@ class naive:
                 )
                 for m in metrics:
                     if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]:
-                        eval_val1 = m(y_test_1, bb_forecast_1, np.array(train[self.target_col]))
-                        eval_val2 = m(y_test_2, bb_forecast_2, np.array(train[self.target_col]))
+                        m1_vals.append(m(y_test_1, bb_forecast_1, np.array(train[self.target_col])))
+                        m2_vals.append(m(y_test_2, bb_forecast_2, np.array(train[self.target_col])))
                     else:
-                        eval_val1 = m(y_test_1, bb_forecast_1)
-                        eval_val2 = m(y_test_2, bb_forecast_2)
-                    metrics_dict1[m.__name__].append(eval_val1)
-                    metrics_dict2[m.__name__].append(eval_val2)
- 
-            split_results = {"cutoff": np.repeat(train.index[-1], len(test)), "fold_index": test.index,
-                             "horizon": np.arange(1, len(test) + 1),
-                "split":  np.repeat(f"fold_{idx + 1}", len(test)),
+                        m1_vals.append(m(y_test_1, bb_forecast_1))
+                        m2_vals.append(m(y_test_2, bb_forecast_2))
+
+            split_df = pd.DataFrame({
+                "cutoff": np.repeat(train.index[-1], len(test)),
+                "fold_index": test.index,
+                "horizon": np.arange(1, len(test) + 1),
+                "split": np.repeat(f"fold_{idx + 1}", len(test)),
                 "y_true": y_test,
                 "y_pred": bb_forecast,
-            }
-            cv_df_ = pd.concat(
-                [cv_df_, pd.DataFrame(split_results)], ignore_index=True
+            })
+            return m_vals, m1_vals, m2_vals, split_df, fold_model
+
+        fold_items = [(idx, tr_i, te_i) for idx, (tr_i, te_i) in enumerate(splits)]
+        if _resolve_n_jobs(n_jobs) <= 1 or len(fold_items) <= 1:
+            fold_outputs = [_run_fold(item, self) for item in fold_items]
+        else:
+            template = copy.deepcopy(self)
+            fold_outputs = _run_parallel(
+                lambda item: _run_fold(item, copy.deepcopy(template)),
+                fold_items,
+                n_jobs=n_jobs,
+                prefer="threads",
             )
+            self.__dict__.update(fold_outputs[-1][4].__dict__)
+
+        cv_frames = []
+        for m_vals, m1_vals, m2_vals, split_df, _ in fold_outputs:
+            for m, v in zip(metrics, m_vals):
+                metrics_dict[m.__name__].append(v)
+            if h_split_point is not None and isinstance(h_split_point, int):
+                for m, v1, v2 in zip(metrics, m1_vals, m2_vals):
+                    metrics_dict1[m.__name__].append(v1)
+                    metrics_dict2[m.__name__].append(v2)
+            cv_frames.append(split_df)
+
+        cv_df_ = pd.concat(cv_frames, ignore_index=True) if cv_frames else pd.DataFrame()
  
         overall_performance = pd.DataFrame(
             [[m.__name__, np.mean(metrics_dict[m.__name__])] for m in metrics],

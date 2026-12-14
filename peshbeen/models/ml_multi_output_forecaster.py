@@ -12,7 +12,7 @@ from peshbeen.transformations import (
     box_cox_transform, back_box_cox_transform,
     rolling_quantile, expanding_mean, expanding_std, expanding_quantile
 )
-from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff
+from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff, _run_parallel, _cap_model_inner_threads, _prefer_threads_for_model, _resolve_n_jobs
 from ..model_selection import SplitTimeSeries
 from ..statstools import lr_trend_model, forecast_trend
 import warnings
@@ -444,25 +444,8 @@ class ml_multi_output_forecaster:
     # FIT
     # ─────────────────────────────────────────────────────────────────────────
 
-    def fit(self,
-            df: pd.DataFrame
-            ) -> None:
-        """
-        Fit the multi-output model to the provided DataFrame.
-
-        Parameters
-        ----------
-        df : pd.DataFrame
-            Training DataFrame containing all target and feature columns.
-
-        Returns
-        -------
-        None
-        """
-        model_df = self.data_prep(df)
-        self.X = model_df.drop(columns=self.target_cols)
-        self.y = np.array(model_df[self.target_cols])
-
+    def _fit_estimator(self) -> None:
+        """Fit the multi-output regressor on already-prepared ``self.X`` and ``self.y``."""
         fit_kwargs = {}
 
         if self.base_estimator_name == "LGBMRegressor" and self.cat_encoder is None:
@@ -489,6 +472,54 @@ class ml_multi_output_forecaster:
                     pass
 
         self.model_fit = self.model.fit(self.X, self.y, **fit_kwargs)
+
+    def _prepare_fold(
+        self,
+        train_df: pd.DataFrame,
+        exog_test: Optional[pd.DataFrame] = None,
+    ) -> Dict[str, Any]:
+        """
+        Precompute wide multi-output training matrix and aligned test exogenous
+        features strictly from ``train_df`` (leak-free fold cache bundle).
+        """
+        model_df = self.data_prep(train_df)
+        self.X = model_df.drop(columns=self.target_cols)
+        self.y = np.array(model_df[self.target_cols])
+
+        prepared_exog = None
+        if exog_test is not None:
+            prepared_exog = exog_test.copy()
+            if self.cat_variables is not None:
+                prepared_exog = self.create_encoded_features(prepared_exog)
+            prepared_exog = prepared_exog[self.exog_cols_]
+
+        state = {k: v for k, v in self.__dict__.items() if k not in ("model", "model_fit")}
+        return {"state": state, "prepared_exog": prepared_exog}
+
+    def _fit_prepared(self, bundle: Dict[str, Any]) -> None:
+        """Fit only the multi-output estimator using a cached fold bundle."""
+        self.__dict__.update(bundle["state"])
+        self._fit_estimator()
+
+    def fit(self,
+            df: pd.DataFrame
+            ) -> None:
+        """
+        Fit the multi-output model to the provided DataFrame.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Training DataFrame containing all target and feature columns.
+
+        Returns
+        -------
+        None
+        """
+        model_df = self.data_prep(df)
+        self.X = model_df.drop(columns=self.target_cols)
+        self.y = np.array(model_df[self.target_cols])
+        self._fit_estimator()
 
     # ─────────────────────────────────────────────────────────────────────────
     # PREDICT
@@ -607,7 +638,8 @@ class ml_multi_output_forecaster:
     def forecast(
         self,
         H: int,
-        exog: Optional[pd.DataFrame] = None
+        exog: Optional[pd.DataFrame] = None,
+        _prepared_exog: bool = False,
     ) -> Dict[str, np.ndarray]:
         """
         Generate forecasts for H future time steps recursively across all targets simultaneously.
@@ -634,7 +666,7 @@ class ml_multi_output_forecaster:
             y_bufs[col] = (buf, len(arr))
 
         # ── Prepare & align exog ──────────────────────────────────────────────
-        if exog is not None:
+        if exog is not None and not _prepared_exog:
             exog = exog.copy()
             if self.cat_variables is not None:
                 exog = self.create_encoded_features(exog)
@@ -815,6 +847,7 @@ class ml_multi_output_forecaster:
         metrics: List[Callable],
         step_size: Optional[int] = None,
         h_split_point: Optional[int] = None,
+        n_jobs: int = 1,
     ) -> pd.DataFrame:
         """
         Expanding-window cross-validation evaluated across all target variables.
@@ -834,6 +867,8 @@ class ml_multi_output_forecaster:
             Step size for expanding window. If None, defaults to test_size.
         h_split_point : int, optional
             Point to split the test set for separate evaluation. Default is None.
+        n_jobs : int, default 1
+            Number of parallel workers across independent CV folds (``-1`` uses all CPUs).
 
         Returns
         -------
@@ -841,32 +876,37 @@ class ml_multi_output_forecaster:
             DataFrame containing detailed cross-validation results with columns: fold, target, cutoff_date, horizon, y_true, y_pred.
         """
         tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
+        splits = list(tscv.split(df))
         if not isinstance(metrics, (list, tuple)):
             metrics = [metrics]
         metric_names = [getattr(m, "__name__", m.__class__.__name__) for m in metrics]
-        rows = []
         fold_scores = {mname: {col: [] for col in self.target_cols} for mname in metric_names}
         if h_split_point is not None and isinstance(h_split_point, int):
             fold_scores_p1 = {mname: {col: [] for col in self.target_cols} for mname in metric_names}
             fold_scores_p2 = {mname: {col: [] for col in self.target_cols} for mname in metric_names}
 
-        for fold, (train_index, test_index) in enumerate(tscv.split(df)):
+        def _run_fold(fold_args, template):
+            fold, train_index, test_index = fold_args
             train, test = df.iloc[train_index], df.iloc[test_index]
             cutoff = train.index[-1]
             x_test = test.drop(columns=self.target_cols)
             exog_t = x_test if x_test.shape[1] > 0 else None
 
-            forecaster = copy.deepcopy(self)
+            forecaster = copy.deepcopy(template)
             forecaster.fit(train)
             all_forecasts = forecaster.forecast(test_size, exog_t)
 
+            fold_rows = []
+            col_scores = {}
+            col_scores_p1 = {}
+            col_scores_p2 = {}
             for col in self.target_cols:
                 y_true = np.asarray(test[col].values)
                 y_pred = np.asarray(all_forecasts[col][:len(y_true)])
                 y_train = np.asarray(train[col].values)
 
                 for h_idx, (yt, yp) in enumerate(zip(y_true, y_pred)):
-                    rows.append({
+                    fold_rows.append({
                         "fold": fold + 1,
                         "target": col,
                         "cutoff_date": cutoff,
@@ -875,12 +915,17 @@ class ml_multi_output_forecaster:
                         "y_pred": yp,
                     })
 
+                col_scores[col] = []
+                if h_split_point is not None and isinstance(h_split_point, int):
+                    col_scores_p1[col] = []
+                    col_scores_p2[col] = []
+
                 for mfunc, mname in zip(metrics, metric_names):
                     if mname in ["MASE", "SMAE", "SRMSE", "RMSSE"]:
                         score = mfunc(y_true, y_pred, y_train)
                     else:
                         score = mfunc(y_true, y_pred)
-                    fold_scores[mname][col].append(score)
+                    col_scores[col].append(score)
 
                     if h_split_point is not None and isinstance(h_split_point, int):
                         y_t1, y_t2 = y_true[:h_split_point], y_true[h_split_point:]
@@ -891,6 +936,31 @@ class ml_multi_output_forecaster:
                         else:
                             s1 = mfunc(y_t1, y_p1)
                             s2 = mfunc(y_t2, y_p2)
+                        col_scores_p1[col].append(s1)
+                        col_scores_p2[col].append(s2)
+
+            return fold_rows, col_scores, col_scores_p1, col_scores_p2
+
+        fold_items = [(fold, tr_i, te_i) for fold, (tr_i, te_i) in enumerate(splits)]
+        template = copy.deepcopy(self)
+        if _resolve_n_jobs(n_jobs) > 1 and len(fold_items) > 1:
+            _cap_model_inner_threads(template)
+        prefer = "threads" if _prefer_threads_for_model(template) else "processes"
+        fold_outputs = _run_parallel(
+            lambda item: _run_fold(item, template),
+            fold_items,
+            n_jobs=n_jobs,
+            prefer=prefer,
+        )
+
+        rows = []
+        for fold_rows, col_scores, col_scores_p1, col_scores_p2 in fold_outputs:
+            rows.extend(fold_rows)
+            for col in self.target_cols:
+                for mname, sc in zip(metric_names, col_scores[col]):
+                    fold_scores[mname][col].append(sc)
+                if h_split_point is not None and isinstance(h_split_point, int):
+                    for mname, s1, s2 in zip(metric_names, col_scores_p1[col], col_scores_p2[col]):
                         fold_scores_p1[mname][col].append(s1)
                         fold_scores_p2[mname][col].append(s2)
 
