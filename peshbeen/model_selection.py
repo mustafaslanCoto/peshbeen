@@ -96,9 +96,9 @@ def _model_prep_key(model_obj):
         "target_col", "id_col", "target_cols",
         "n_lag", "lags", "lag_transform",
         "box_cox", "lamda", "lamdas", "biasadj", "box_cox_biasadj",
-        "difference", "diffs", "season_diff", "seasonal_diff", "season_diffs",
+        "difference", "diff", "diffs", "season_diff", "seasonal_diff", "season_diffs",
         "trend", "pol", "pol_degree", "ets_params", "ets_model", "ets_fit",
-        "cps", "change_points",
+        "cps", "change_points", "cons",
         "cat_variables", "cat_encoder", "categorical_encoder", "cat_encoder_key",
         "id_col_encoder", "series_encoding", "target_scaler", "future_exog", "H",
         "add_lags", "exog_scaling", "scale_target", "zero_shift",
@@ -164,7 +164,7 @@ def _attach_shadow_to_bundle(
     """
     base_state = base_bundle["state"]
     base_X = base_state.get("X")
-    if base_X is None or not train_df.index.is_unique:
+    if base_X is None or not isinstance(base_X, pd.DataFrame) or not train_df.index.is_unique:
         return None
     pos_idx = train_df.index.get_indexer(base_X.index)
     if (pos_idx < 0).any():
@@ -255,7 +255,9 @@ def optuna_tune(
         Metric function to minimise.
     param_space : dict
         Each value must be a callable that accepts an Optuna `trial` and returns a value.
-        May include model hyperparameters as well as `'lags'`, `'lag_transform'`, `'box_cox'`, and `'box_cox_biasadj'`.
+        May include model hyperparameters (e.g. estimator params, `arima`/`ets` params, or
+        `ms_arr` params such as `'ridge'`, `'n_components'`, `'switching_var'`) as well as
+        `'lags'`, `'lag_transform'`, `'box_cox'`, and `'box_cox_biasadj'`.
     step_size : int, optional
         Step size between CV folds.
     eval_num : int, optional
@@ -319,11 +321,16 @@ def optuna_tune(
 
     def _apply_forecaster_params(target_model, params):
         if target_model.get_name() == "ms_arr":
-            target_model.coeffs = None
-            target_model.stds = None
+            target_model._reset_for_cv()
 
         if "lags" in params:
-            new_lags = list(range(1, params["lags"] + 1)) if isinstance(params["lags"], int) else list(params["lags"])
+            raw_lags = params["lags"]
+            if raw_lags is None or (isinstance(raw_lags, list) and len(raw_lags) == 0):
+                new_lags = None
+            elif isinstance(raw_lags, (int, np.integer)):
+                new_lags = list(range(1, int(raw_lags) + 1))
+            else:
+                new_lags = list(raw_lags)
             if hasattr(target_model, "lags"):
                 target_model.lags = new_lags
             else:
@@ -376,7 +383,10 @@ def optuna_tune(
 
         if model_.get_name() in ("arima", "ets"):
             model_.set_params(params=fit_params)
-        elif model_.get_name() in ("glm", "ms_arr"):
+        elif model_.get_name() == "ms_arr":
+            if fit_params:
+                model_.set_params(params=fit_params)
+        elif model_.get_name() == "glm":
             pass
         elif fit_params and hasattr(model_, "model") and hasattr(model_.model, "set_params"):
             model_.model.set_params(**fit_params)
@@ -1382,11 +1392,11 @@ def optuna_feature_selection(
       before freezing the winning feature set (either stopping if `early_stop=True` or spending
       remaining trials tuning hyperparameters on the frozen subset without importance overhead).
 
-    Supports `ml_forecaster` and `ml_direct_forecaster`.
+    Supports `ml_forecaster`, `ml_direct_forecaster`, and `ms_arr`.
 
     Parameters
     ----------
-    model : ml_forecaster or ml_direct_forecaster
+    model : ml_forecaster, ml_direct_forecaster, or ms_arr
         Configured but unfitted forecasting model. Never mutated (except attaching
         `trials_df` and `pruning_history_`).
     df : pd.DataFrame
@@ -1400,8 +1410,9 @@ def optuna_feature_selection(
         Metric function to minimize (e.g. `MAE`, `RMSE`, `MASE`).
     param_space : dict, optional
         Optional Optuna hyperparameter search space mapping parameter names to
-        callables taking `trial`. Must not contain `'lags'` when `select_lags=True`
-        or `'lag_transform'` when `select_transforms=True`.
+        callables taking `trial` (including `ms_arr` parameters such as `'ridge'`,
+        `'n_components'`, `'switching_var'`). Must not contain `'lags'` when
+        `select_lags=True` or `'lag_transform'` when `select_transforms=True`.
     step_size : int, optional
         Step size between CV folds. Defaults to `test_size`.
     eval_num : int, default 50
@@ -1445,10 +1456,12 @@ def optuna_feature_selection(
     importance_method : {"auto", "native", "permutation", "oof_permutation"}, default "auto"
         How feature importances are computed per fold:
         - `"auto"`: uses native `feature_importances_` or standardized `|coef_| * std(X)`
-          (unwrapping `sklearn.pipeline.Pipeline` when feature count is unchanged), and
+          (unwrapping `sklearn.pipeline.Pipeline` when feature count is unchanged; for
+          `ms_arr`, uses posterior-occupancy-weighted standardized `|coeffs| * std(X)`), and
           falls back to grouped permutation importance for estimators without native
           importances (e.g. `HistGradientBoostingRegressor`, `SVR`, `MLPRegressor`).
-        - `"native"`: requires native `feature_importances_` / `coef_` and raises `ValueError` otherwise.
+        - `"native"`: requires native `feature_importances_` / `coef_` (or `ms_arr` `coeffs`)
+          and raises `ValueError` otherwise.
         - `"permutation"`: always uses grouped in-sample MSE permutation importance.
         - `"oof_permutation"`: fits a clone on the chronological prefix of each training fold
           and computes grouped MSE permutation importance on the unseen temporal tail.
@@ -1503,12 +1516,13 @@ def optuna_feature_selection(
         raise ImportError("optuna is required for hyperparameter optimization. Install with `pip install optuna`.")
 
     # ── 1. Validate model & arguments ────────────────────────────────────────
-    if not hasattr(model, "get_name") or model.get_name() not in ("ml_forecaster", "ml_direct_forecaster"):
+    if not hasattr(model, "get_name") or model.get_name() not in ("ml_forecaster", "ml_direct_forecaster", "ms_arr"):
         raise ValueError(
-            "optuna_feature_selection currently supports only `ml_forecaster` and `ml_direct_forecaster`."
+            "optuna_feature_selection currently supports only `ml_forecaster`, `ml_direct_forecaster`, and `ms_arr`."
         )
 
     is_direct = model.get_name() == "ml_direct_forecaster"
+    is_ms_arr = model.get_name() == "ms_arr"
     if is_direct:
         test_size = max(model.H)
         eval_indices = [h - 1 for h in model.H]
@@ -1616,7 +1630,8 @@ def optuna_feature_selection(
     cand_exog_set = set(cand_exog)
     permanent_df_exog = [c for c in all_df_exog if c not in cand_exog_set]
 
-    orig_lags = list(model.n_lag) if getattr(model, "n_lag", None) is not None else []
+    raw_orig_lags = getattr(model, "lags", None) if is_ms_arr else getattr(model, "n_lag", None)
+    orig_lags = list(raw_orig_lags) if raw_orig_lags is not None else []
     if select_lags and orig_lags:
         permanent_lags = [
             l for l in orig_lags
@@ -1700,12 +1715,18 @@ def optuna_feature_selection(
     def _apply_wrapper_params(target_model, params: dict) -> None:
         if "lags" in params:
             v = params["lags"]
-            if isinstance(v, int):
-                target_model.n_lag = list(range(1, v + 1))
+            if v is None or (isinstance(v, list) and len(v) == 0):
+                norm_lags = None
+            elif isinstance(v, (int, np.integer)):
+                norm_lags = list(range(1, int(v) + 1))
             elif isinstance(v, list):
-                target_model.n_lag = list(v)
+                norm_lags = list(v)
             else:
-                target_model.n_lag = v
+                norm_lags = v
+            if is_ms_arr:
+                target_model.lags = norm_lags
+            else:
+                target_model.n_lag = norm_lags
         if "lag_transform" in params:
             target_model.lag_transform = params["lag_transform"]
         if "box_cox" in params:
@@ -1906,6 +1927,129 @@ def optuna_feature_selection(
                 return imp / total if total > 0.0 else np.zeros_like(imp)
         return None
 
+    def _ms_arr_native_importances(
+        fitted_model,
+        X_arr: np.ndarray,
+        col_offset: int,
+        logical_names: List[str],
+    ) -> Dict[str, float]:
+        """Posterior-occupancy-weighted standardized |coeffs| * std(X) for ms_arr."""
+        if X_arr.shape[1] <= col_offset:
+            return {}
+        post = np.asarray(fitted_model.posterior, dtype=np.float64)
+        w_regime = post.sum(axis=1)
+        w_sum = float(w_regime.sum())
+        if w_sum > 0.0:
+            w_regime = w_regime / w_sum
+        else:
+            w_regime = np.full(fitted_model.N, 1.0 / max(1, fitted_model.N), dtype=np.float64)
+
+        coeffs_feat = np.abs(np.asarray(fitted_model.coeffs, dtype=np.float64)[:, col_offset:])
+        x_std = np.std(X_arr[:, col_offset:], axis=0, ddof=0)
+        x_std = np.where(np.isfinite(x_std), x_std, 0.0)
+        raw_imp = np.maximum((w_regime @ coeffs_feat) * x_std, 0.0)
+        total = float(raw_imp.sum())
+        norm_imp = raw_imp / total if total > 0.0 else np.zeros_like(raw_imp)
+
+        agg: Dict[str, float] = {}
+        for lname, val in zip(logical_names, norm_imp):
+            agg[lname] = agg.get(lname, 0.0) + float(val)
+        return agg
+
+    def _ms_arr_grouped_permutation_importances(
+        X_arr: np.ndarray,
+        y_arr: np.ndarray,
+        coeffs: np.ndarray,
+        state_weights: np.ndarray,
+        col_groups: Dict[str, List[int]],
+        col_offset: int,
+    ) -> Dict[str, float]:
+        """Grouped MSE permutation importance on regime-weighted ms_arr predictions."""
+        base_pred = np.sum((coeffs @ X_arr.T) * state_weights, axis=0)
+        base_mse = float(np.mean((y_arr - base_pred) ** 2))
+        X_work = X_arr.copy()
+        n_rows = X_work.shape[0]
+        raw_scores: Dict[str, float] = {}
+
+        for logical_name, rel_idxs in col_groups.items():
+            abs_idxs = [i + col_offset for i in rel_idxs]
+            orig_block = X_work[:, abs_idxs].copy()
+            acc = 0.0
+            for _ in range(n_perm_repeats):
+                perm = perm_rng.permutation(n_rows)
+                X_work[:, abs_idxs] = orig_block[perm]
+                pred_p = np.sum((coeffs @ X_work.T) * state_weights, axis=0)
+                acc += float(np.mean((y_arr - pred_p) ** 2)) - base_mse
+            X_work[:, abs_idxs] = orig_block
+            raw_scores[logical_name] = max(0.0, acc / n_perm_repeats)
+
+        total = sum(raw_scores.values())
+        if total <= 0.0:
+            return {k: 0.0 for k in raw_scores}
+        return {k: v / total for k, v in raw_scores.items()}
+
+    def _ms_arr_oof_permutation_importances(
+        fitted_model,
+        X_arr: np.ndarray,
+        y_arr: np.ndarray,
+        col_groups: Dict[str, List[int]],
+        col_offset: int,
+    ) -> Dict[str, float]:
+        """Chronological prefix-fit + causal forward-state OOF permutation importance for ms_arr."""
+        n_rows = X_arr.shape[0]
+        if n_rows < 20:
+            return _ms_arr_grouped_permutation_importances(
+                X_arr,
+                y_arr,
+                np.asarray(fitted_model.coeffs, dtype=np.float64),
+                np.asarray(fitted_model.posterior, dtype=np.float64),
+                col_groups,
+                col_offset,
+            )
+
+        val_len = max(5, min(max(test_size, int(0.15 * n_rows)), int(0.30 * n_rows), n_rows - 10))
+        X_tr = np.ascontiguousarray(X_arr[:-val_len], dtype=np.float64)
+        X_va = np.ascontiguousarray(X_arr[-val_len:], dtype=np.float64)
+        y_tr = np.ascontiguousarray(y_arr[:-val_len], dtype=np.float64)
+        y_va = np.ascontiguousarray(y_arr[-val_len:], dtype=np.float64)
+
+        n_comp = fitted_model.N
+        p_dim = X_tr.shape[1]
+        beta_ols = np.linalg.lstsq(X_tr, y_tr, rcond=None)[0]
+        resid_ols = y_tr - X_tr @ beta_ols
+        base_std = max(float(np.sqrt(np.mean(resid_ols ** 2))), 1e-4)
+
+        user_c = getattr(fitted_model, "_init_coeffs", None)
+        if getattr(fitted_model, "_user_coeffs", False) and user_c is not None and user_c.shape == (n_comp, p_dim):
+            coeffs_init = np.ascontiguousarray(user_c, dtype=np.float64)
+        else:
+            coeffs_init = np.ascontiguousarray(np.tile(beta_ols, (n_comp, 1)), dtype=np.float64)
+
+        user_s = getattr(fitted_model, "_init_stds", None)
+        if getattr(fitted_model, "_user_stds", False) and user_s is not None and len(user_s) == n_comp:
+            stds_init = np.ascontiguousarray(user_s, dtype=np.float64)
+        else:
+            scales = np.linspace(0.9, 1.1, n_comp) if n_comp > 1 else np.array([1.0])
+            stds_init = np.ascontiguousarray(np.maximum(base_std * scales, 1e-4), dtype=np.float64)
+
+        pi_init = np.ascontiguousarray(fitted_model._init_pi, dtype=np.float64)
+        a_init = np.ascontiguousarray(fitted_model._init_A, dtype=np.float64)
+
+        import peshbeen._core as _core
+        coeffs_tr, _, _, a_tr, log_forward_tr, *_ = _core.ms_arr_em_fit(
+            X_tr, y_tr, coeffs_init, stds_init, pi_init, a_init,
+            bool(fitted_model.switching_var), float(fitted_model.ridge),
+            int(fitted_model.iter), float(fitted_model.tol), 1e-5, 1e-5,
+        )
+        forward_va = _core.ms_forecast_forward(
+            np.ascontiguousarray(log_forward_tr[:, -1], dtype=np.float64),
+            np.ascontiguousarray(a_tr, dtype=np.float64),
+            int(val_len),
+        )
+        return _ms_arr_grouped_permutation_importances(
+            X_va, y_va, coeffs_tr, forward_va, col_groups, col_offset
+        )
+
     known_non_cat_base = (
         {k for k, m in candidate_meta.items() if m["type"] != "exog"}
         | {f"{target_col}_lag_{l}" for l in permanent_lags}
@@ -1915,6 +2059,29 @@ def optuna_feature_selection(
 
     def _extract_fold_importances(fitted_model, active_cat_vars: List[str], active_non_cat_exogs: List[str]) -> Dict[str, float]:
         """Extract normalized logical-feature importances for one CV fold."""
+        if is_ms_arr:
+            X_arr = np.asarray(fitted_model.X, dtype=np.float64)
+            y_arr = np.asarray(fitted_model.y, dtype=np.float64).ravel()
+            all_cols = list(fitted_model.col_names)
+            col_offset = 1 if bool(getattr(fitted_model, "cons", False)) else 0
+            feat_cols = all_cols[col_offset:]
+            use_cat_map = fitted_model.cat_encoder is not None and len(active_cat_vars) > 0
+            exact_non_cat_cols = known_non_cat_base | set(active_non_cat_exogs)
+            logical_names, col_groups = _map_cols_to_logical(feat_cols, active_cat_vars, use_cat_map, exact_non_cat_cols)
+
+            if importance_method == "oof_permutation":
+                return _ms_arr_oof_permutation_importances(fitted_model, X_arr, y_arr, col_groups, col_offset)
+            if importance_method == "permutation":
+                return _ms_arr_grouped_permutation_importances(
+                    X_arr,
+                    y_arr,
+                    np.asarray(fitted_model.coeffs, dtype=np.float64),
+                    np.asarray(fitted_model.posterior, dtype=np.float64),
+                    col_groups,
+                    col_offset,
+                )
+            return _ms_arr_native_importances(fitted_model, X_arr, col_offset, logical_names)
+
         X_df = fitted_model.X
         cols = list(X_df.columns)
         use_cat_map = fitted_model.cat_encoder is not None and len(active_cat_vars) > 0
@@ -2127,11 +2294,16 @@ def optuna_feature_selection(
         active_exog_set = set(cur_exogs)
 
         model_template = model.copy()
-        if hasattr(model_template, "model"):
+        if is_ms_arr:
+            model_template._reset_for_cv()
+        elif hasattr(model_template, "model"):
             model_template.model = _clone_unfitted_estimator(model_template.model)
 
         if "lags" not in params:
-            model_template.n_lag = cur_lags if cur_lags else None
+            if is_ms_arr:
+                model_template.lags = cur_lags if cur_lags else None
+            else:
+                model_template.n_lag = cur_lags if cur_lags else None
         if "lag_transform" not in params:
             model_template.lag_transform = cur_transforms if cur_transforms else None
 
@@ -2147,7 +2319,10 @@ def optuna_feature_selection(
             model_template.future_exog = active_future if active_future else None
 
         _apply_wrapper_params(model_template, params)
-        if fit_params and hasattr(model_template, "model") and hasattr(model_template.model, "set_params"):
+        if is_ms_arr:
+            if fit_params:
+                model_template.set_params(params=fit_params)
+        elif fit_params and hasattr(model_template, "model") and hasattr(model_template.model, "set_params"):
             model_template.model.set_params(**fit_params)
 
         df_cols = [target_col] + cur_exogs
@@ -2185,7 +2360,7 @@ def optuna_feature_selection(
                     fold_cache.put(prep_key, step_idx, bundle)
                 fold_model._fit_prepared(bundle)
                 used_bundle = True
-            elif has_fold_cache and use_shadow and not is_direct:
+            elif has_fold_cache and use_shadow and not is_direct and not is_ms_arr:
                 # Shadow mode on ml_forecaster: cache clean base matrix and inject trial/fold random noise columns fast.
                 fold_seed = (None if random_state is None else (random_state + trial.number * 1009 + step_idx))
                 fold_rng = np.random.default_rng(fold_seed)

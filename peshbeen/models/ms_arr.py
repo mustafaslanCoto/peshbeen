@@ -71,12 +71,14 @@ class ms_arr:
         self.switching_var = switching_var
         self.iter = int(n_iter)
         self.tol = float(tol)
-        self.ridge = float(ridge)
+        self.ridge = self._validate_ridge(ridge)
         self.verb = verbose
         self.coeffs = np.array(coefficients, dtype=np.float64) if coefficients is not None else None
         self.stds = np.array(stds, dtype=np.float64) if stds is not None else None
         self._user_coeffs = coefficients is not None
         self._user_stds = stds is not None
+        self._init_coeffs = self.coeffs.copy() if self._user_coeffs else None
+        self._init_stds = self.stds.copy() if self._user_stds else None
         self.cps = change_points
         self.pol = pol_degree
 
@@ -94,45 +96,10 @@ class ms_arr:
 
         # ── trend ─────────────────────────────────────────────────────────────
         self.trend = trend
-        self.ets_model: Dict[str, Any] = {}
-        self.ets_fit: Dict[str, Any] = {}
-        if self.trend == "ets" and ets_params is not None:
-            if not isinstance(ets_params, dict):
-                raise TypeError("ets_params must be a dictionary of constructor and/or fit parameters.")
-            constructor_params = {
-                "trend", "damped_trend", "seasonal", "seasonal_periods", "initialization_method",
-                "initial_level", "initial_trend", "initial_seasonal", "bounds", "dates", "freq", "missing",
-            }
-            fit_params = {
-                "optimized", "smoothing_level", "smoothing_trend", "smoothing_seasonal", "damping_trend",
-                "remove_bias", "start_params", "method", "minimize_kwargs", "use_brute",
-            }
-            for param, val in ets_params.items():
-                if param in constructor_params:
-                    self.ets_model[param] = val
-                elif param in fit_params:
-                    self.ets_fit[param] = val
+        self.ets_model, self.ets_fit = self._parse_ets_params(ets_params) if self.trend == "ets" else ({}, {})
 
         # ── lags (validated and deduplicated) ─────────────────────────────────
-        if lags is None:
-            self.lags = None
-        elif isinstance(lags, bool):
-            raise TypeError("lags must be a positive int or list of positive ints, not bool.")
-        elif isinstance(lags, int):
-            if lags < 1:
-                raise ValueError("lags must be >= 1.")
-            self.lags = list(range(1, lags + 1))
-        elif isinstance(lags, list):
-            if len(lags) == 0:
-                self.lags = None
-            else:
-                if not all(isinstance(l, int) and not isinstance(l, bool) for l in lags):
-                    raise TypeError("lags list must contain only integers (no bools).")
-                if any(l < 1 for l in lags):
-                    raise ValueError("All elements in lags list must be >= 1.")
-                self.lags = list(dict.fromkeys(lags))
-        else:
-            raise TypeError("lags must be an int or a list of ints.")
+        self.lags = self._normalize_lags(lags)
 
         # ── differencing ──────────────────────────────────────────────────────
         if difference is not None:
@@ -153,20 +120,92 @@ class ms_arr:
         self._random_state = random_state
         self._startprob_prior = startprob_prior
         self._transmat_prior = transmat_prior
-        self.rng = np.random.default_rng(random_state)
+        self._user_init_state = init_state is not None
+        self._user_trans_matrix = trans_matrix is not None
 
-        if init_state is None:
-            self.pi = self.rng.dirichlet(np.repeat(startprob_prior, self.N))
+        if init_state is not None:
+            self._init_pi = np.array(init_state, dtype=np.float64)
         else:
-            self.pi = np.array(init_state, dtype=np.float64)
-        self._init_pi = self.pi.copy()
+            self._init_pi = np.empty(0, dtype=np.float64)
 
+        if trans_matrix is not None:
+            self._init_A = np.array(trans_matrix, dtype=np.float64)
+        else:
+            self._init_A = np.empty((0, 0), dtype=np.float64)
+
+        self._init_hmm_priors()
         self.is_fitted = False
-        if trans_matrix is None:
-            self.A = self.rng.dirichlet(np.repeat(transmat_prior, self.N), size=self.N)
-        else:
-            self.A = np.array(trans_matrix, dtype=np.float64)
-        self._init_A = self.A.copy()
+
+    @staticmethod
+    def _validate_ridge(val: Any) -> float:
+        if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)):
+            raise TypeError("ridge must be a non-negative finite number.")
+        fval = float(val)
+        if not np.isfinite(fval) or fval < 0.0:
+            raise ValueError("ridge must be a non-negative finite number.")
+        return fval
+
+    @staticmethod
+    def _normalize_lags(lags: Optional[Union[int, List[int]]]) -> Optional[List[int]]:
+        if lags is None:
+            return None
+        if isinstance(lags, bool):
+            raise TypeError("lags must be a positive int or list of positive ints, not bool.")
+        if isinstance(lags, (int, np.integer)):
+            lags_int = int(lags)
+            if lags_int < 1:
+                raise ValueError("lags must be >= 1.")
+            return list(range(1, lags_int + 1))
+        if isinstance(lags, list):
+            if len(lags) == 0:
+                return None
+            if not all(isinstance(l, (int, np.integer)) and not isinstance(l, bool) for l in lags):
+                raise TypeError("lags list must contain only integers (no bools).")
+            clean_lags = [int(l) for l in lags]
+            if any(l < 1 for l in clean_lags):
+                raise ValueError("All elements in lags list must be >= 1.")
+            return list(dict.fromkeys(clean_lags))
+        raise TypeError("lags must be an int or a list of ints.")
+
+    @staticmethod
+    def _parse_ets_params(ets_params: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        if ets_params is None:
+            return {}, {}
+        if not isinstance(ets_params, dict):
+            raise TypeError("ets_params must be a dictionary of constructor and/or fit parameters.")
+        constructor_params = {
+            "trend", "damped_trend", "seasonal", "seasonal_periods", "initialization_method",
+            "initial_level", "initial_trend", "initial_seasonal", "bounds", "dates", "freq", "missing",
+        }
+        fit_params = {
+            "optimized", "smoothing_level", "smoothing_trend", "smoothing_seasonal", "damping_trend",
+            "remove_bias", "start_params", "method", "minimize_kwargs", "use_brute",
+        }
+        ets_model: Dict[str, Any] = {}
+        ets_fit: Dict[str, Any] = {}
+        for param, val in ets_params.items():
+            if param in constructor_params:
+                ets_model[param] = val
+            elif param in fit_params:
+                ets_fit[param] = val
+        return ets_model, ets_fit
+
+    def _init_hmm_priors(self, force_pi: bool = False, force_A: bool = False) -> None:
+        self.rng = np.random.default_rng(self._random_state)
+        if (not self._user_init_state) or force_pi or len(self._init_pi) != self.N:
+            self._init_pi = self.rng.dirichlet(np.repeat(self._startprob_prior, self.N))
+        if (not self._user_trans_matrix) or force_A or self._init_A.shape != (self.N, self.N):
+            self._init_A = self.rng.dirichlet(np.repeat(self._transmat_prior, self.N), size=self.N)
+        self.pi = self._init_pi.copy()
+        self.A = self._init_A.copy()
+
+    def _reset_for_cv(self) -> None:
+        """Reset fitted state so CV/tuning folds start cleanly from initial priors."""
+        self.is_fitted = False
+        self.coeffs = self._init_coeffs.copy() if (self._user_coeffs and self._init_coeffs is not None) else None
+        self.stds = self._init_stds.copy() if (self._user_stds and self._init_stds is not None) else None
+        self.pi = self._init_pi.copy()
+        self.A = self._init_A.copy()
 
     # ─────────────────────────────────────────────────────────────────────────
     # DATA PREPARATION
@@ -185,6 +224,8 @@ class ms_arr:
             return dfc
 
         dfc = dfc.dropna()
+        self._ols_beta = None
+        self._ols_base_std = None
         self.orig_target = dfc[self.target_col].to_numpy(dtype=np.float64, copy=True)
         self.has_neg = bool(np.any(self.orig_target < 0))
 
@@ -262,7 +303,12 @@ class ms_arr:
         self.y = np.ascontiguousarray(df_clean[self.target_col].to_numpy(dtype=np.float64))
         self.T = len(self.y)
 
-        # ── Initialise coefficients/stds once (and re-init if feature shape changed) ─
+        self._init_em_params()
+
+        return df_clean
+
+    def _init_em_params(self) -> None:
+        """Initialise emission coefficients and stds once (or when shape changes)."""
         need_coeffs = (
             self.coeffs is None
             or self.coeffs.ndim != 2
@@ -270,17 +316,23 @@ class ms_arr:
         )
         need_stds = self.stds is None or len(self.stds) != self.N
         if need_coeffs or need_stds:
-            beta_ols = np.linalg.lstsq(self.X, self.y, rcond=None)[0]
-            resid = self.y - self.X @ beta_ols
-            base_std = max(float(np.sqrt(np.mean(resid ** 2))), 1e-4)
+            cached_beta = getattr(self, "_ols_beta", None)
+            cached_std = getattr(self, "_ols_base_std", None)
+            if cached_beta is not None and cached_std is not None and len(cached_beta) == self.X.shape[1]:
+                beta_ols = cached_beta
+                base_std = cached_std
+            else:
+                beta_ols = np.linalg.lstsq(self.X, self.y, rcond=None)[0]
+                resid = self.y - self.X @ beta_ols
+                base_std = max(float(np.sqrt(np.mean(resid ** 2))), 1e-4)
+                self._ols_beta = beta_ols
+                self._ols_base_std = base_std
             if need_coeffs:
                 self.coeffs = np.tile(beta_ols, (self.N, 1))
             if need_stds:
                 # Slight deterministic scale spread breaks symmetry cleanly across regimes
                 scales = np.linspace(0.9, 1.1, self.N) if self.N > 1 else np.array([1.0])
                 self.stds = np.maximum(base_std * scales, 1e-4)
-
-        return df_clean
 
     # ─────────────────────────────────────────────────────────────────────────
     # COEFFICIENT UPDATE (Python reference matching Rust ms_arr.rs)
@@ -393,13 +445,10 @@ class ms_arr:
         )
 
     # ─────────────────────────────────────────────────────────────────────────
-    # FIT (EM training)
+    # FIT (EM training) & FOLD CACHING
     # ─────────────────────────────────────────────────────────────────────────
 
-    def fit(self, df: pd.DataFrame) -> float:
-        """Fit the MS-ARR model using the Rust-accelerated EM algorithm."""
-        self.data_prep(df)
-
+    def _run_em(self) -> float:
         x_c = np.ascontiguousarray(self.X, dtype=np.float64)
         y_c = np.ascontiguousarray(self.y, dtype=np.float64)
         c_c = np.ascontiguousarray(self.coeffs, dtype=np.float64)
@@ -431,6 +480,50 @@ class ms_arr:
                 print("Converged.")
         self.is_fitted = True
         return self.LL
+
+    def _prepare_fold(
+        self,
+        train_df: pd.DataFrame,
+        exog_df: Optional[pd.DataFrame] = None,
+    ) -> Dict[str, Any]:
+        """Build leak-free fold data-prep artifacts once so Optuna trials share preprocessing."""
+        self.data_prep(train_df)
+
+        prepared_exog = None
+        if exog_df is not None:
+            exog_in = (
+                exog_df.drop(columns=[self.target_col])
+                if isinstance(exog_df, pd.DataFrame) and self.target_col in exog_df.columns
+                else exog_df
+            )
+            prepared_exog = self.data_prep(exog_in) if self.cat_variables is not None else exog_in.copy()
+
+        prep_attrs = (
+            "preprocess", "orig_target", "has_neg", "is_zero", "trans_data", "fitted_lamda",
+            "len", "target_orig", "trend_vals", "lr_model", "ets_model_fit",
+            "orig", "orig_d", "_y_hist", "_valid_orig_target", "_valid_trans_data",
+            "col_names", "X", "y", "T", "_ols_beta", "_ols_base_std",
+        )
+        deep_attrs = {"preprocess", "lr_model", "ets_model_fit"}
+        state = {
+            k: (copy.deepcopy(getattr(self, k)) if k in deep_attrs else getattr(self, k))
+            for k in prep_attrs
+            if hasattr(self, k)
+        }
+        return {"state": state, "prepared_exog": prepared_exog}
+
+    def _fit_prepared(self, bundle: Dict[str, Any]) -> float:
+        """Restore cached fold data-prep state and run EM with current trial hyperparameters."""
+        for attr, val in bundle["state"].items():
+            setattr(self, attr, val)
+        self._reset_for_cv()
+        self._init_em_params()
+        return self._run_em()
+
+    def fit(self, df: pd.DataFrame) -> float:
+        """Fit the MS-ARR model using the Rust-accelerated EM algorithm."""
+        self.data_prep(df)
+        return self._run_em()
 
     # ─────────────────────────────────────────────────────────────────────────
     # predict_in_sample
@@ -554,6 +647,7 @@ class ms_arr:
         self,
         H: int,
         exog: Optional[pd.DataFrame] = None,
+        _prepared_exog: bool = False,
     ) -> np.ndarray:
         """Generate multi-step probability-weighted forecasts for H future steps."""
         if not self.is_fitted:
@@ -578,7 +672,7 @@ class ms_arr:
                 if isinstance(exog, pd.DataFrame) and self.target_col in exog.columns
                 else exog
             )
-            exog_prep = self.data_prep(exog_in) if self.cat_variables is not None else exog_in
+            exog_prep = exog_in if (_prepared_exog or self.cat_variables is None) else self.data_prep(exog_in)
             if isinstance(exog_prep, pd.DataFrame):
                 missing_cols = [c for c in expected_exog_cols if c not in exog_prep.columns]
                 if missing_cols:
@@ -736,13 +830,7 @@ class ms_arr:
 
         # Build clean, leakage-free fold template (never inherits full-data fit)
         template = copy.deepcopy(self)
-        template.is_fitted = False
-        if not self._user_coeffs:
-            template.coeffs = None
-        if not self._user_stds:
-            template.stds = None
-        template.pi = self._init_pi.copy()
-        template.A = self._init_A.copy()
+        template._reset_for_cv()
         if n_iter is not None:
             template.iter = int(n_iter)
 
@@ -832,6 +920,109 @@ class ms_arr:
             )
         self.cv_summary = overall_performance
         return cv_df_
+
+    def set_params(self, params: Optional[Dict[str, Any]] = None, **kwargs) -> "ms_arr":
+        """Update MS-ARR hyperparameters and configuration, resetting fitted state."""
+        updates: Dict[str, Any] = {}
+        if params is not None:
+            if not isinstance(params, dict):
+                raise TypeError("params must be a dictionary")
+            updates.update(params)
+        updates.update(kwargs)
+
+        allowed = {
+            "n_components", "lags", "lag_transform", "difference", "seasonal_diff",
+            "trend", "pol_degree", "ets_params", "change_points", "box_cox",
+            "box_cox_biasadj", "add_constant", "cat_variables", "categorical_encoder",
+            "method", "switching_var", "startprob_prior", "transmat_prior",
+            "n_iter", "tol", "ridge", "random_state", "verbose",
+        }
+        unknown = set(updates) - allowed
+        if unknown:
+            raise ValueError(f"Unknown parameter(s): {sorted(unknown)}")
+
+        reinit_hmm = False
+        for k, v in updates.items():
+            if k == "ridge":
+                self.ridge = self._validate_ridge(v)
+            elif k == "n_components":
+                if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) < 1:
+                    raise ValueError("n_components must be an integer >= 1.")
+                self.N = int(v)
+                reinit_hmm = True
+            elif k == "switching_var":
+                self.switching_var = bool(v)
+            elif k == "startprob_prior":
+                if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)) or not np.isfinite(float(v)) or float(v) <= 0.0:
+                    raise ValueError("startprob_prior must be a positive finite number.")
+                self._startprob_prior = float(v)
+                reinit_hmm = True
+            elif k == "transmat_prior":
+                if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)) or not np.isfinite(float(v)) or float(v) <= 0.0:
+                    raise ValueError("transmat_prior must be a positive finite number.")
+                self._transmat_prior = float(v)
+                reinit_hmm = True
+            elif k == "n_iter":
+                if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) < 1:
+                    raise ValueError("n_iter must be an integer >= 1.")
+                self.iter = int(v)
+            elif k == "tol":
+                if isinstance(v, bool) or not isinstance(v, (int, float, np.integer, np.floating)) or not np.isfinite(float(v)) or float(v) <= 0.0:
+                    raise ValueError("tol must be a positive finite number.")
+                self.tol = float(v)
+            elif k == "lags":
+                self.lags = self._normalize_lags(v)
+            elif k == "lag_transform":
+                self.lag_transform = v
+            elif k == "difference":
+                if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 0):
+                    raise ValueError("difference must be a non-negative integer or None.")
+                self.diff = v if (v is not None and v > 0) else None
+            elif k == "seasonal_diff":
+                if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 0):
+                    raise ValueError("seasonal_diff must be a non-negative integer or None.")
+                self.season_diff = v if (v is not None and v > 0) else None
+            elif k == "trend":
+                self.trend = v
+            elif k == "pol_degree":
+                self.pol = v
+            elif k == "ets_params":
+                self.ets_model, self.ets_fit = self._parse_ets_params(v)
+            elif k == "change_points":
+                self.cps = v
+            elif k == "box_cox":
+                if isinstance(v, bool):
+                    self.box_cox = v
+                    self.lamda = None
+                elif isinstance(v, (float, int)):
+                    self.box_cox = True
+                    self.lamda = float(v)
+                else:
+                    raise TypeError("box_cox must be a bool or numeric lambda value.")
+                self.fitted_lamda = self.lamda
+            elif k == "box_cox_biasadj":
+                self.biasadj = bool(v)
+            elif k == "add_constant":
+                self.cons = bool(v)
+            elif k == "cat_variables":
+                self.cat_variables = v
+            elif k == "categorical_encoder":
+                self.cat_encoder = v
+            elif k == "method":
+                self.method = v
+            elif k == "random_state":
+                self._random_state = v
+                reinit_hmm = True
+            elif k == "verbose":
+                self.verb = bool(v)
+
+        if self.trend != "ets" and "ets_params" not in updates:
+            self.ets_model, self.ets_fit = {}, {}
+
+        if reinit_hmm:
+            self._init_hmm_priors()
+        self._reset_for_cv()
+        return self
 
     def get_name(self):
         return "ms_arr"

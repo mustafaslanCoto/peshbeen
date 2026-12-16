@@ -60,6 +60,7 @@ python-source = "."
 module-name = "peshbeen._core"
 features = ["pyo3/extension-module"]
 include = ["peshbeen/data/*"]
+exclude = ["AGENTS.md", "lit/**"]
 
 [tool.nbdev]
 repo = "peshbeen"

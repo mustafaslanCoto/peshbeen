@@ -5,6 +5,8 @@ __all__ = []
 
 # %% ../../nbs/modules/02_models/00_index.ipynb #313a58b5
 from importlib import import_module
+import sys
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 _MODEL_EXPORTS = {
@@ -54,4 +56,18 @@ def __getattr__(name: str):
 
 def __dir__():
     return sorted(list(globals().keys()) + __all__)
+
+
+class _ModelsModule(ModuleType):
+    def __getattribute__(self, name: str):
+        val = super().__getattribute__(name)
+        if name in _MODEL_EXPORTS and isinstance(val, ModuleType) and hasattr(val, name):
+            obj = getattr(val, name)
+            setattr(self, name, obj)
+            return obj
+        return val
+
+
+if __name__ != "__main__" and __name__ in sys.modules:
+    sys.modules[__name__].__class__ = _ModelsModule
 
