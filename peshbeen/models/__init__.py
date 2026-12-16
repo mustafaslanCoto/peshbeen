@@ -4,22 +4,54 @@
 __all__ = []
 
 # %% ../../nbs/modules/02_models/00_index.ipynb #313a58b5
-# do not show warnings for now
+from importlib import import_module
+from typing import TYPE_CHECKING
 
-import warnings
-warnings.filterwarnings("ignore")
-from .ml_forecaster import ml_forecaster
-from .ml_multi_output_forecaster import ml_multi_output_forecaster
-from .var import var
-from .ms_arr import ms_arr
-from .ms_var import ms_var
-from .arima import arima
-from .naive import naive
-from .ets import ets
-from .glm import glm
-from .pesh import pesh
-from .ml_direct_forecaster import ml_direct_forecaster
-from .ml_multi_forecaster import ml_multi_forecaster
-from .panel_forecaster import panel_forecaster
-from .auto_arima import auto_arima
+_MODEL_EXPORTS = {
+    "ml_forecaster": "ml_forecaster",
+    "ml_multi_output_forecaster": "ml_multi_output_forecaster",
+    "var": "var",
+    "ms_arr": "ms_arr",
+    "ms_var": "ms_var",
+    "arima": "arima",
+    "naive": "naive",
+    "ets": "ets",
+    "glm": "glm",
+    "pesh": "pesh",
+    "ml_direct_forecaster": "ml_direct_forecaster",
+    "ml_multi_forecaster": "ml_multi_forecaster",
+    "panel_forecaster": "panel_forecaster",
+    "auto_arima": "auto_arima",
+}
+
+__all__ = list(_MODEL_EXPORTS.keys())
+
+if TYPE_CHECKING:
+    from peshbeen.models.ml_forecaster import ml_forecaster
+    from peshbeen.models.ml_multi_output_forecaster import ml_multi_output_forecaster
+    from peshbeen.models.var import var
+    from peshbeen.models.ms_arr import ms_arr
+    from peshbeen.models.ms_var import ms_var
+    from peshbeen.models.arima import arima
+    from peshbeen.models.naive import naive
+    from peshbeen.models.ets import ets
+    from peshbeen.models.glm import glm
+    from peshbeen.models.pesh import pesh
+    from peshbeen.models.ml_direct_forecaster import ml_direct_forecaster
+    from peshbeen.models.ml_multi_forecaster import ml_multi_forecaster
+    from peshbeen.models.panel_forecaster import panel_forecaster
+    from peshbeen.models.auto_arima import auto_arima
+
+
+def __getattr__(name: str):
+    if name in _MODEL_EXPORTS:
+        module = import_module(f".{_MODEL_EXPORTS[name]}", __name__)
+        obj = getattr(module, name)
+        globals()[name] = obj
+        return obj
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(list(globals().keys()) + __all__)
 

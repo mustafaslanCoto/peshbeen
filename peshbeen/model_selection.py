@@ -219,7 +219,6 @@ import pandas as pd
 import numpy as np
 from sklearn.linear_model import LinearRegression
 import warnings
-warnings.filterwarnings("ignore")
 from typing import List, Dict, Optional, Callable, Tuple, Any, Union
 
 def optuna_tune(

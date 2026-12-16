@@ -1,8 +1,8 @@
+mod ets;
 mod linalg;
 mod metrics;
 mod ms_arr;
 mod ms_var;
-mod prob;
 mod sarimax;
 mod transforms;
 
@@ -23,12 +23,19 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sarimax::sarimax_iir_filter, m)?)?;
     m.add_function(wrap_pyfunction!(sarimax::sarimax_forecast_disturbance, m)?)?;
 
+    // Exponential Smoothing (ETS / Holt-Winters)
+    m.add_function(wrap_pyfunction!(ets::ets_fit_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(ets::ets_forecast_rs, m)?)?;
+
     // Transforms, Panel step features & Differencing
     m.add_function(wrap_pyfunction!(transforms::rolling_series_rs, m)?)?;
     m.add_function(wrap_pyfunction!(transforms::expanding_series_rs, m)?)?;
     m.add_function(wrap_pyfunction!(transforms::rolling_last_rs, m)?)?;
     m.add_function(wrap_pyfunction!(transforms::expanding_last_rs, m)?)?;
     m.add_function(wrap_pyfunction!(transforms::panel_step_features_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(transforms::panel_step_features_window_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(transforms::multi_step_features_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(transforms::panel_build_features_rs, m)?)?;
     m.add_function(wrap_pyfunction!(transforms::seasonal_diff_rs, m)?)?;
     m.add_function(wrap_pyfunction!(transforms::invert_seasonal_diff_rs, m)?)?;
     m.add_function(wrap_pyfunction!(transforms::undiff_ts_rs, m)?)?;
@@ -45,11 +52,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(metrics::mase_rs, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::cfe_rs, m)?)?;
     m.add_function(wrap_pyfunction!(metrics::cfe_abs_rs, m)?)?;
-
-    // Probabilistic quantiles
-    m.add_function(wrap_pyfunction!(prob::conformal_quantiles_2d_rs, m)?)?;
-    m.add_function(wrap_pyfunction!(prob::conformal_quantiles_1d_rs, m)?)?;
-    m.add_function(wrap_pyfunction!(prob::bootstrap_quantiles_rs, m)?)?;
 
     Ok(())
 }

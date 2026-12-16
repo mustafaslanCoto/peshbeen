@@ -2,16 +2,14 @@
 
 # %% ../../nbs/modules/02_models/08_naive.ipynb #3167faec
 from __future__ import annotations
-from typing import List, Optional, Callable, Tuple, Union
+from typing import List, Optional, Callable, Union
+import copy
 import numpy as np
 import pandas as pd
-import copy
-from ..transformations import (box_cox_transform, back_box_cox_transform)
+from ..transformations import box_cox_transform, back_box_cox_transform
 from ..model_selection import SplitTimeSeries
 from ..helpers import _run_parallel, _resolve_n_jobs
-# dot not show warnings
-import warnings
-warnings.filterwarnings("ignore")
+
 
 class naive:
     def __init__(
@@ -21,104 +19,84 @@ class naive:
         box_cox: Union[bool, float] = False,
         box_cox_biasadj: bool = False,
     ) -> None:
- 
         """
         Naïve forecaster.
-    
+
         Two modes controlled by ``season_period``:
-    
+
         * **Non-seasonal** (``season_period=None``): every forecast step repeats
-        the last observed value in the training series.
+          the last observed value in the training series.
         * **Seasonal** (``season_period=m``): forecast values are taken from the
-        last complete season and cycled forward — i.e. step ``h`` is predicted
-        by ``y[T - m + ((h-1) % m)]``, where ``T`` is the last training index.
-    
+          last complete season and cycled forward — i.e. step ``h`` is predicted
+          by ``y[T - m + ((h-1) % m)]``, where ``T`` is the last training index.
+
         Parameters
         ----------
         target_col : str
             Name of the target variable column.
         season_period : int or None, default None
-            Seasonal period ``m``.  ``None`` selects the non-seasonal naïve method.  When provided and the training series is shorter than ``m``, ``forecast`` returns an array of ``NaN``.
-        box_cox : bool or float, optional
-            Whether to apply Box-Cox transformation to the target variable. If a float value is provided, it will be used as the lambda parameter for the Box-Cox transformation. If True, the lambda parameter will be estimated from the data.
+            Seasonal period ``m`` (>= 1). ``None`` selects non-seasonal naïve.
+            When the training series is shorter than ``m``, ``forecast`` returns ``NaN``s.
+        box_cox : bool or float, default False
+            Whether to apply Box-Cox transformation (``True`` estimates lambda; float fixes it).
         box_cox_biasadj : bool, default False
-            Bias adjustment when inverting the manual Box-Cox on forecasts.
-        
-        Returns
-        -------
-        None
+            Bias adjustment when inverting Box-Cox on forecasts.
         """
- 
-        self.target_col  = target_col
+        self.target_col = target_col
+        if season_period is not None:
+            if isinstance(season_period, bool) or not isinstance(season_period, int) or season_period < 1:
+                raise ValueError("season_period must be a positive integer (>= 1) or None.")
         self.season_period = season_period
+
         if isinstance(box_cox, bool):
             self.box_cox = box_cox
             self.lamda = None
         elif isinstance(box_cox, (float, int)):
             self.box_cox = True
-            self.lamda = box_cox
-        self.biasadj       = box_cox_biasadj
- 
+            self.lamda = float(box_cox)
+        else:
+            raise TypeError("box_cox must be a bool or numeric lambda value.")
+        self.fitted_lamda = self.lamda
+        self.biasadj = box_cox_biasadj
+
         # ── placeholders set during fit ────────────────────────────────────────
-        self.tuned_params   = None
-        self.actuals        = None
+        self.tuned_params = None
+        self.actuals = None
         self.prob_forecasts = None
- 
+
     # ─────────────────────────────────────────────────────────────────────────
     # DATA PREPARATION
     # ─────────────────────────────────────────────────────────────────────────
- 
+
     def data_prep(self, df: pd.DataFrame) -> pd.DataFrame:
-        """
-        Apply preprocessing and return a cleaned DataFrame.
- 
-        Pipeline: manual Box-Cox → ``dropna`` → return target column only.
- 
-        Parameters
-        ----------
-        df : pd.DataFrame
-            Input DataFrame containing the target column.
- 
-        Returns
-        -------
-        pd.DataFrame
-        """
-        dfc = df.copy()
-        self.orig_target = dfc[self.target_col].values # store for generating in sample residuals later
-        # ── manual Box-Cox ────────────────────────────────────────────────────
-        if self.box_cox:
-            self.is_zero = np.any(np.array(dfc[self.target_col]) < 1)
-            self.trans_data, self.lamda = box_cox_transform(
-                x=dfc[self.target_col], shift=self.is_zero,
+        """Extract target column, drop missing rows, and apply optional Box-Cox transform."""
+        y_raw = df[self.target_col].to_numpy(dtype=np.float64, copy=False)
+        valid_mask = ~np.isnan(y_raw)
+        self.orig_target = np.array(y_raw[valid_mask], dtype=np.float64, copy=True)
+        self.has_neg = bool(np.any(self.orig_target < 0)) if len(self.orig_target) > 0 else False
+
+        if self.box_cox and len(self.orig_target) > 0:
+            self.is_zero = bool(np.any(self.orig_target < 1))
+            self.trans_data, self.fitted_lamda = box_cox_transform(
+                x=self.orig_target,
+                shift=self.is_zero,
                 box_cox_lmda=self.lamda,
             )
-            dfc[self.target_col] = self.trans_data
- 
-        return dfc[[self.target_col]].dropna()
- 
+            vals = self.trans_data
+        else:
+            vals = self.orig_target
+
+        return pd.DataFrame({self.target_col: vals}, index=df.index[valid_mask])
+
     # ─────────────────────────────────────────────────────────────────────────
     # FIT
     # ─────────────────────────────────────────────────────────────────────────
- 
-    def fit(self, df: pd.DataFrame) -> None:
-        """
-        Store the values needed for naïve forecasting.
- 
-        No statistical model is estimated.  ``fit`` simply applies
-        ``data_prep`` and records the training series so that ``forecast``
-        can replicate the correct naïve pattern.
- 
-        Parameters
-        ----------
-        df : pd.DataFrame
-            Training DataFrame containing the target column.
- 
-        Returns
-        -------
-        None
-        """
+
+    def fit(self, df: pd.DataFrame) -> "naive":
+        """Store the cleaned (and optionally transformed) training series."""
         model_df = self.data_prep(df)
-        self.y   = model_df[self.target_col].to_numpy()
+        self.y = model_df[self.target_col].to_numpy(dtype=np.float64, copy=False)
+        return self
 
     # ─────────────────────────────────────────────────────────────────────────
     # predict_in_sample
@@ -126,105 +104,104 @@ class naive:
 
     def predict_in_sample(self) -> np.ndarray:
         """
-        Generate in-sample predictions and residuals for the training data. This can be useful for diagnostic purposes, such as checking for patterns in the residuals or calculating in-sample performance metrics.
+        Generate in-sample fitted values and residuals on the original target scale.
 
         Returns
         -------
         np.ndarray
-            In-sample fitted values and residuals for the training data.
+            In-sample fitted values (with leading ``NaN``s for the first ``k`` periods).
+            ``self.in_samp_resids`` contains the valid non-NaN residuals ``y_t - y_hat_t``.
         """
-
-        # if .fit has not been called yet, error out
         if not hasattr(self, "y"):
             raise ValueError("Model has not been fitted yet. Call .fit() before predict_in_sample().")
 
+        n = len(self.y)
+        k = self.season_period if self.season_period is not None else 1
 
-        # residuals are the difference between the today and yesterday values in the transformed scale (after all transformations are applied in the correct order in data_prep)
+        if n <= k:
+            self.fitted_values = np.full(n, np.nan, dtype=np.float64)
+            self.in_samp_resids = np.array([], dtype=np.float64)
+            return self.fitted_values
 
-        if self.season_period is not None:
-            # for seasonal naive, the in-sample residuals are the difference between the value at time t and the value at time t-m (the last season)
-             self.in_samp_resids = self.y - np.concatenate([np.repeat(np.nan, self.season_period), self.y[:-self.season_period]])
-        else:
-            # for non-seasonal naive, the in-sample residuals are the difference between the value at time t and the value at time t-1 (the last observed value)
-            self.in_samp_resids = self.y - np.concatenate([np.repeat(np.nan, 1), self.y[:-1]])
-
+        fitted_model_valid = self.y[:-k].copy()
         if not self.box_cox:
-            self.fitted_values = self.orig_target + self.in_samp_resids
-            
+            fitted_valid = self.orig_target[:-k].copy()
+            self.in_samp_resids = self.orig_target[k:] - fitted_valid
         else:
-            bc_fitted= self.trans_data + self.in_samp_resids
-            self.fitted_values = back_box_cox_transform(
-                y_pred=bc_fitted, lmda=self.lamda,
-                shift=self.is_zero)
-            self.in_samp_resids = self.orig_target - self.fitted_values
-        # add NaNs for the initial periods where fitted values are not available due to lag features        if fit_len < len(self.orig_target):
- 
+            lmda = getattr(self, "fitted_lamda", self.lamda)
+            bc_fitted = fitted_model_valid
+            if lmda is not None and lmda > 0:
+                bc_fitted = np.maximum(bc_fitted, -1.0 / lmda + 1e-6)
+            elif lmda is not None and lmda < 0:
+                bc_fitted = np.minimum(bc_fitted, -1.0 / lmda - 1e-6)
+            fitted_valid = back_box_cox_transform(
+                y_pred=bc_fitted,
+                lmda=lmda,
+                shift=self.is_zero,
+                box_cox_biasadj=self.biasadj,
+            )
+            self.in_samp_resids = self.orig_target[k:] - fitted_valid
+
+        self.fitted_values = np.empty(n, dtype=np.float64)
+        self.fitted_values[:k] = np.nan
+        self.fitted_values[k:] = fitted_valid
+        return self.fitted_values
+
     # ─────────────────────────────────────────────────────────────────────────
     # FORECAST
     # ─────────────────────────────────────────────────────────────────────────
- 
+
     def forecast(
         self,
         H: int,
         exog: Optional[pd.DataFrame] = None,
     ) -> np.ndarray:
-        
         """
-        Generate naïve forecasts.
- 
-        Parameters
-        ----------
-        H : int
-            Forecast horizon.
-        exog : pd.DataFrame or None
-            Accepted for API consistency with other models but silently ignored — naïve forecasts do not use exogenous variables.
- 
-        Returns
-        -------
-        np.ndarray
-            Forecast values of length `H`.
+        Generate naïve forecasts of length ``H``.
+
+        ``exog`` is accepted for API consistency and ignored.
         """
-        s = self.y  # already cleaned and Box-Cox transformed by data_prep
- 
+        if not hasattr(self, "y"):
+            raise ValueError("Model has not been fitted yet. Call .fit() before forecast().")
+
+        s = self.y
         if self.season_period is None:
-            # ── Non-seasonal naïve: repeat the last observed value ─────────────
             if len(s) == 0:
-                forecasts = np.full(H, np.nan)
-            else:
-                forecasts = np.full(H, s[-1])
- 
+                return np.full(H, np.nan, dtype=np.float64)
+            forecasts = np.full(H, s[-1], dtype=np.float64)
         else:
-            # ── Seasonal naïve: cycle the last season forward ──────────────────
             m = self.season_period
             if len(s) < m:
-                forecasts = np.full(H, np.nan)
-            else:
-                last_season = s[-m:]
-                repeats     = H // m
-                remainder   = H % m
-                forecasts   = np.tile(last_season, repeats)
-                if remainder > 0:
-                    forecasts = np.concatenate([forecasts, last_season[:remainder]])
- 
-        # ── non-negativity ────────────────────────────────────────────────────
-        forecasts = np.array([max(0, x) for x in forecasts])
- 
-        # ── invert manual Box-Cox ─────────────────────────────────────────────
+                return np.full(H, np.nan, dtype=np.float64)
+            forecasts = np.resize(s[-m:], H).astype(np.float64, copy=True)
+
+        # 1. Invert Box-Cox (preserving any NaNs and before non-negativity clipping)
         if self.box_cox:
+            lmda = getattr(self, "fitted_lamda", self.lamda)
+            if lmda is not None and lmda > 0:
+                forecasts = np.where(np.isnan(forecasts), np.nan, np.maximum(forecasts, -1.0 / lmda + 1e-6))
+            elif lmda is not None and lmda < 0:
+                forecasts = np.where(np.isnan(forecasts), np.nan, np.minimum(forecasts, -1.0 / lmda - 1e-6))
             forecasts = back_box_cox_transform(
-                y_pred=forecasts, lmda=self.lamda,
-                shift=self.is_zero, box_cox_biasadj=self.biasadj,
+                y_pred=forecasts,
+                lmda=lmda,
+                shift=self.is_zero,
+                box_cox_biasadj=self.biasadj,
             )
- 
+
+        # 2. Non-negativity only for non-negative training targets (never turning NaN into 0)
+        if not getattr(self, "has_neg", False):
+            forecasts = np.where(np.isnan(forecasts), np.nan, np.maximum(forecasts, 0.0))
+
         return forecasts
- 
+
     def copy(self):
         return copy.deepcopy(self)
- 
+
     # ─────────────────────────────────────────────────────────────────────────
-    # CROSS-VALIDATION  (identical signature and logic to ets.cross_validate)
+    # CROSS-VALIDATION
     # ─────────────────────────────────────────────────────────────────────────
- 
+
     def cross_validate(
         self,
         df: pd.DataFrame,
@@ -234,35 +211,15 @@ class naive:
         step_size: int = 1,
         h_split_point: Optional[int] = None,
         n_jobs: int = 1,
-    ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-        """
-        Run time-series cross-validation.
- 
-        Parameters
-        ----------
-        df : pd.DataFrame
-            Full dataset.
-        cv_split : int
-            Number of CV folds.
-        test_size : int
-            Test window size per fold.
-        metrics : list of callable
-            Metric functions (e.g. ``[MAE, RMSE]``) used to evaluate forecast accuracy across folds. Call ``.cv_summary()`` after cross-validation to retrieve the aggregated scores.
-        step_size : int, default 1
-            Step size to advance the test window each fold.
-        h_split_point : int or None, default None
-            Split the test window into two sub-horizons for separate short- and long-term evaluation.
-        n_jobs : int, default 1
-            Number of parallel workers across independent CV folds (``-1`` uses all CPUs).
- 
-        Returns
-        -------
-        overall_performance : pd.DataFrame and cv_predictions : pd.DataFrame
-            Summary DataFrame with mean metric scores across folds, and (optionally) a fold-level DataFrame with true vs. predicted values for each fold.
-        """
-        tscv = SplitTimeSeries(
-            n_splits=cv_split, test_size=test_size, step_size=step_size
-        )
+    ) -> pd.DataFrame:
+        """Run expanding-window time-series cross-validation."""
+        if h_split_point is not None:
+            if not isinstance(h_split_point, int) or isinstance(h_split_point, bool) or not (0 < h_split_point < test_size):
+                raise ValueError(
+                    f"h_split_point must be an int with 0 < h_split_point < test_size ({test_size}), got {h_split_point}."
+                )
+
+        tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
         splits = list(tscv.split(df))
         metrics_dict = {m.__name__: [] for m in metrics}
         if h_split_point is not None:
@@ -271,29 +228,29 @@ class naive:
 
         def _run_fold(fold_args, fold_model):
             idx, train_index, test_index = fold_args
+            if len(train_index) == 0:
+                raise ValueError(f"CV fold {idx + 1} has an empty training split; reduce cv_split or test_size.")
             train, test = df.iloc[train_index], df.iloc[test_index]
-            x_test = test.drop(columns=[self.target_col])
-            y_test = np.array(test[self.target_col])
+            y_test = test[self.target_col].to_numpy()
+            y_train = train[self.target_col].to_numpy()
 
             fold_model.fit(train)
-            bb_forecast = np.array(fold_model.forecast(test_size, x_test))
+            bb_forecast = fold_model.forecast(test_size)
 
             m_vals = [
-                m(y_test, bb_forecast, train[self.target_col])
-                if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]
+                m(y_test, bb_forecast, y_train)
+                if m.__name__ in ("MASE", "SMAE", "SRMSE", "RMSSE")
                 else m(y_test, bb_forecast)
                 for m in metrics
             ]
             m1_vals, m2_vals = [], []
-            if h_split_point is not None and isinstance(h_split_point, int):
+            if h_split_point is not None:
                 y_test_1, y_test_2 = y_test[:h_split_point], y_test[h_split_point:]
-                bb_forecast_1, bb_forecast_2 = (
-                    bb_forecast[:h_split_point], bb_forecast[h_split_point:]
-                )
+                bb_forecast_1, bb_forecast_2 = bb_forecast[:h_split_point], bb_forecast[h_split_point:]
                 for m in metrics:
-                    if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]:
-                        m1_vals.append(m(y_test_1, bb_forecast_1, np.array(train[self.target_col])))
-                        m2_vals.append(m(y_test_2, bb_forecast_2, np.array(train[self.target_col])))
+                    if m.__name__ in ("MASE", "SMAE", "SRMSE", "RMSSE"):
+                        m1_vals.append(m(y_test_1, bb_forecast_1, y_train))
+                        m2_vals.append(m(y_test_2, bb_forecast_2, y_train))
                     else:
                         m1_vals.append(m(y_test_1, bb_forecast_1))
                         m2_vals.append(m(y_test_2, bb_forecast_2))
@@ -309,53 +266,52 @@ class naive:
             return m_vals, m1_vals, m2_vals, split_df, fold_model
 
         fold_items = [(idx, tr_i, te_i) for idx, (tr_i, te_i) in enumerate(splits)]
-        if _resolve_n_jobs(n_jobs) <= 1 or len(fold_items) <= 1:
-            fold_outputs = [_run_fold(item, self) for item in fold_items]
+        template = copy.deepcopy(self)
+        # Skip threadpool overhead for ultra-fast non-Box-Cox slicing
+        if not self.box_cox or _resolve_n_jobs(n_jobs) <= 1 or len(fold_items) <= 1:
+            fold_outputs = [_run_fold(item, copy.deepcopy(template)) for item in fold_items]
         else:
-            template = copy.deepcopy(self)
             fold_outputs = _run_parallel(
                 lambda item: _run_fold(item, copy.deepcopy(template)),
                 fold_items,
                 n_jobs=n_jobs,
                 prefer="threads",
             )
+        if fold_outputs:
             self.__dict__.update(fold_outputs[-1][4].__dict__)
 
         cv_frames = []
         for m_vals, m1_vals, m2_vals, split_df, _ in fold_outputs:
             for m, v in zip(metrics, m_vals):
                 metrics_dict[m.__name__].append(v)
-            if h_split_point is not None and isinstance(h_split_point, int):
+            if h_split_point is not None:
                 for m, v1, v2 in zip(metrics, m1_vals, m2_vals):
                     metrics_dict1[m.__name__].append(v1)
                     metrics_dict2[m.__name__].append(v2)
             cv_frames.append(split_df)
 
         cv_df_ = pd.concat(cv_frames, ignore_index=True) if cv_frames else pd.DataFrame()
- 
+
         overall_performance = pd.DataFrame(
             [[m.__name__, np.mean(metrics_dict[m.__name__])] for m in metrics],
             columns=["eval_metric", "overall_score"],
         )
- 
-        if h_split_point is not None and isinstance(h_split_point, int):
+        if h_split_point is not None:
             perf_1_df = pd.DataFrame(
                 [[m.__name__, np.mean(metrics_dict1[m.__name__])] for m in metrics],
                 columns=["eval_metric", f"1-{h_split_point}"],
             )
             perf_2_df = pd.DataFrame(
                 [[m.__name__, np.mean(metrics_dict2[m.__name__])] for m in metrics],
-                columns=["eval_metric", f"{h_split_point+1}-{test_size}"],
+                columns=["eval_metric", f"{h_split_point + 1}-{test_size}"],
             )
-            overall_performance = (
-                overall_performance
-                .merge(perf_1_df, on="eval_metric")
-                .merge(perf_2_df, on="eval_metric")
+            overall_performance = overall_performance.merge(perf_1_df, on="eval_metric").merge(
+                perf_2_df, on="eval_metric"
             )
+
         self.cv_summary = overall_performance
         return cv_df_
 
-    # a name for the class that is more descriptive of its purpose
     def get_name(self):
         return "naive"
 

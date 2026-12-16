@@ -1,5 +1,5 @@
-use ndarray::{Array1, Array2};
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use ndarray::{Array1, Array2, Array3};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
@@ -429,6 +429,193 @@ pub fn panel_step_features_rs<'py>(
     out.into_pyarray(py)
 }
 
+/// Zero-copy variant of `panel_step_features_rs` that operates on the prefix `&row[..t_curr]`
+/// of a preallocated contiguous `(N, T_max)` history buffer without cloning `history_2d`.
+#[pyfunction]
+pub fn panel_step_features_window_rs<'py>(
+    py: Python<'py>,
+    history_2d: PyReadonlyArray2<'py, f64>,
+    t_curr: usize,
+    lags: Vec<usize>,
+    specs: Vec<(u8, usize, usize, usize, f64)>,
+) -> Bound<'py, PyArray2<f64>> {
+    let view = history_2d.as_array();
+    let n_series = view.nrows();
+    let stride_cols = view.ncols();
+    let eff_t = t_curr.min(stride_cols);
+    let n_lags = lags.len();
+    let n_tf = specs.len();
+    let n_cols = n_lags + n_tf;
+
+    if let Some(flat_hist) = view.as_slice() {
+        let mut flat_out = vec![0.0_f64; n_series * n_cols];
+        if n_cols > 0 && n_series > 0 {
+            py.allow_threads(|| {
+                flat_out
+                    .par_chunks_mut(n_cols)
+                    .enumerate()
+                    .for_each(|(s, r_out)| {
+                        let row_start = s * stride_cols;
+                        let sl = &flat_hist[row_start..(row_start + eff_t)];
+                        for (idx, &lg) in lags.iter().enumerate() {
+                            r_out[idx] = if lg > 0 && lg <= eff_t {
+                                sl[eff_t - lg]
+                            } else {
+                                f64::NAN
+                            };
+                        }
+                        for (idx, &(kind_code, win, shift, min_s, q)) in specs.iter().enumerate() {
+                            r_out[n_lags + idx] = if kind_code < 5 {
+                                rolling_last_core(sl, kind_code, win, shift, min_s, q, true)
+                            } else {
+                                expanding_last_core(sl, kind_code - 5, shift, q, true)
+                            };
+                        }
+                    });
+            });
+        }
+        return Array2::from_shape_vec((n_series, n_cols), flat_out)
+            .unwrap()
+            .into_pyarray(py);
+    }
+
+    // Fallback for non-contiguous arrays
+    let owned = view.to_owned();
+    let mut flat_out = vec![0.0_f64; n_series * n_cols];
+    if n_cols > 0 && n_series > 0 {
+        py.allow_threads(|| {
+            let flat_hist = owned.as_slice().unwrap();
+            flat_out
+                .par_chunks_mut(n_cols)
+                .enumerate()
+                .for_each(|(s, r_out)| {
+                    let row_start = s * stride_cols;
+                    let sl = &flat_hist[row_start..(row_start + eff_t)];
+                    for (idx, &lg) in lags.iter().enumerate() {
+                        r_out[idx] = if lg > 0 && lg <= eff_t {
+                            sl[eff_t - lg]
+                        } else {
+                            f64::NAN
+                        };
+                    }
+                    for (idx, &(kind_code, win, shift, min_s, q)) in specs.iter().enumerate() {
+                        r_out[n_lags + idx] = if kind_code < 5 {
+                            rolling_last_core(sl, kind_code, win, shift, min_s, q, true)
+                        } else {
+                            expanding_last_core(sl, kind_code - 5, shift, q, true)
+                        };
+                    }
+                });
+        });
+    }
+    Array2::from_shape_vec((n_series, n_cols), flat_out)
+        .unwrap()
+        .into_pyarray(py)
+}
+
+/// Evaluate cross-series lag and lag-transform features for a single forecast step across all series
+/// in one zero-copy Rust call (used by `ml_multi_forecaster` and `ml_multi_output_forecaster`).
+/// `lag_pairs`: Vec<(series_idx, lag)>
+/// `tf_specs`: Vec<(series_idx, kind_code, window_size, shift, min_samples, quantile)>
+#[pyfunction]
+pub fn multi_step_features_rs<'py>(
+    py: Python<'py>,
+    history_2d: PyReadonlyArray2<'py, f64>,
+    t_curr: usize,
+    lag_pairs: Vec<(usize, usize)>,
+    tf_specs: Vec<(usize, u8, usize, usize, usize, f64)>,
+) -> Bound<'py, PyArray1<f64>> {
+    let view = history_2d.as_array();
+    let n_series = view.nrows();
+    let stride_cols = view.ncols();
+    let eff_t = t_curr.min(stride_cols);
+    let n_lags = lag_pairs.len();
+    let n_tf = tf_specs.len();
+
+    let compute = |flat_hist: &[f64]| -> Vec<f64> {
+        let mut out = vec![f64::NAN; n_lags + n_tf];
+        for (idx, &(s_idx, lg)) in lag_pairs.iter().enumerate() {
+            if s_idx < n_series && lg > 0 && lg <= eff_t {
+                out[idx] = flat_hist[s_idx * stride_cols + (eff_t - lg)];
+            }
+        }
+        for (idx, &(s_idx, kind_code, win, shift, min_s, q)) in tf_specs.iter().enumerate() {
+            if s_idx < n_series {
+                let row_start = s_idx * stride_cols;
+                let sl = &flat_hist[row_start..(row_start + eff_t)];
+                out[n_lags + idx] = if kind_code < 5 {
+                    rolling_last_core(sl, kind_code, win, shift, min_s, q, true)
+                } else {
+                    expanding_last_core(sl, kind_code - 5, shift, q, true)
+                };
+            }
+        }
+        out
+    };
+
+    let out = if let Some(flat_hist) = view.as_slice() {
+        py.allow_threads(|| compute(flat_hist))
+    } else {
+        let owned = view.to_owned();
+        py.allow_threads(|| compute(owned.as_slice().unwrap()))
+    };
+
+    Array1::from(out).into_pyarray(py)
+}
+
+/// Batch-compute full training lag and lag-transform feature tensors across `N` series in parallel.
+/// Input `series_2d`: shape `(N, T)` (each row is one series).
+/// Output: shape `(N, T, n_lags + n_tf)`.
+#[pyfunction]
+pub fn panel_build_features_rs<'py>(
+    py: Python<'py>,
+    series_2d: PyReadonlyArray2<'py, f64>,
+    lags: Vec<usize>,
+    specs: Vec<(u8, usize, usize, usize, f64)>,
+) -> Bound<'py, PyArray3<f64>> {
+    let owned = series_2d.as_array().to_owned();
+    let n_series = owned.nrows();
+    let t_len = owned.ncols();
+    let n_lags = lags.len();
+    let n_tf = specs.len();
+    let n_cols = n_lags + n_tf;
+
+    let mut flat_out = vec![f64::NAN; n_series * t_len * n_cols];
+    if n_cols > 0 && t_len > 0 && n_series > 0 {
+        py.allow_threads(|| {
+            let flat_in = owned.as_slice().unwrap();
+            flat_out
+                .par_chunks_mut(t_len * n_cols)
+                .enumerate()
+                .for_each(|(s, s_out)| {
+                    let row = &flat_in[(s * t_len)..((s + 1) * t_len)];
+                    for (j, &lg) in lags.iter().enumerate() {
+                        if lg > 0 && lg < t_len {
+                            for t in lg..t_len {
+                                s_out[t * n_cols + j] = row[t - lg];
+                            }
+                        }
+                    }
+                    for (j, &(kind_code, win, shift, min_s, q)) in specs.iter().enumerate() {
+                        let col_vals = if kind_code < 5 {
+                            rolling_series_core(row, kind_code, win, shift, min_s, q, false)
+                        } else {
+                            expanding_series_core(row, kind_code - 5, shift, q, false)
+                        };
+                        let col_idx = n_lags + j;
+                        for (t, &v) in col_vals.iter().enumerate() {
+                            s_out[t * n_cols + col_idx] = v;
+                        }
+                    }
+                });
+        });
+    }
+
+    Array3::from_shape_vec((n_series, t_len, n_cols), flat_out)
+        .unwrap()
+        .into_pyarray(py)
+}
+
 #[pyfunction]
 pub fn seasonal_diff_rs<'py>(
     py: Python<'py>,
@@ -437,6 +624,9 @@ pub fn seasonal_diff_rs<'py>(
 ) -> Bound<'py, PyArray1<f64>> {
     let arr = data.as_array().to_vec();
     let res = py.allow_threads(|| {
+        if seasonal_period == 0 {
+            return arr;
+        }
         let n = arr.len();
         let mut out = vec![f64::NAN; n];
         for i in seasonal_period..n {
@@ -457,6 +647,9 @@ pub fn invert_seasonal_diff_rs<'py>(
     let orig = orig_data.as_array().to_vec();
     let diff = diff_data.as_array().to_vec();
     let res = py.allow_threads(|| {
+        if seasonal_period == 0 || orig.is_empty() {
+            return diff;
+        }
         let start = orig.len().saturating_sub(seasonal_period);
         let mut buf = orig[start..].to_vec();
         let m = buf.len();
@@ -479,6 +672,9 @@ pub fn undiff_ts_rs<'py>(
     let orig = original_data.as_array().to_vec();
     let diff = differenced_data.as_array().to_vec();
     let res = py.allow_threads(|| {
+        if n == 0 {
+            return diff;
+        }
         let mut curr = diff;
         if n > 1 {
             for i in (1..n).rev() {

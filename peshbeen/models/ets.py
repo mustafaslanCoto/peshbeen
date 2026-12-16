@@ -3,18 +3,88 @@
 # %% ../../nbs/modules/02_models/07_ets.ipynb #928028da
 from __future__ import annotations
 from typing import List, Dict, Optional, Callable, Tuple, Any, Union
+import copy
 import numpy as np
 import pandas as pd
-import copy
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
-from ..transformations import (box_cox_transform, back_box_cox_transform)
+from ..transformations import box_cox_transform, back_box_cox_transform
 from ..model_selection import SplitTimeSeries
 from ..helpers import _run_parallel, _prefer_threads_for_model, _resolve_n_jobs
-# dot not show warnings
-import warnings
-warnings.filterwarnings("ignore")
+import peshbeen._core as _core
+
+
+def _norm_ets_component(val: Optional[str], name: str) -> Tuple[Optional[str], int]:
+    """Normalize ETS trend/seasonal string into canonical short name and Rust integer code."""
+    if val is None:
+        return None, 0
+    low = str(val).strip().lower()
+    if low in ("add", "additive"):
+        return "add", 1
+    if low in ("mul", "multiplicative"):
+        return "mul", 2
+    raise ValueError(f"Unknown {name}='{val}'. Use None, 'add'/'additive', or 'mul'/'multiplicative'.")
+
+
+class _RustETSResult:
+    """Lightweight result wrapper matching key attributes of statsmodels HoltWintersResults."""
+
+    def __init__(self, res: dict, trend_code: int, seasonal_code: int, damped: bool):
+        self.fittedvalues = np.asarray(res["fittedvalues"], dtype=np.float64)
+        self.resid = np.asarray(res["resid"], dtype=np.float64)
+        self.level = np.asarray(res["level"], dtype=np.float64)
+        self.trend = np.asarray(res["trend"], dtype=np.float64)
+        self.season = np.asarray(res["season"], dtype=np.float64)
+        self.sse = float(res["sse"])
+        self.aic = float(res["aic"])
+        self.aicc = float(res["aicc"])
+        self.bic = float(res["bic"])
+        self.k = int(res["k"])
+        self._last_level = float(res["last_level"])
+        self._last_trend = float(res["last_trend"])
+        self._last_season = np.ascontiguousarray(res["last_season"], dtype=np.float64)
+        self._trend_code = int(trend_code)
+        self._seasonal_code = int(seasonal_code)
+        self._damped = bool(damped)
+        self._phi = float(res["damping_trend"]) if res["damping_trend"] is not None else 1.0
+        self._bias = float(res["bias"])
+        self.params = {
+            "smoothing_level": float(res["smoothing_level"]),
+            "smoothing_trend": float(res["smoothing_trend"]) if res["smoothing_trend"] is not None else np.nan,
+            "smoothing_seasonal": float(res["smoothing_seasonal"]) if res["smoothing_seasonal"] is not None else np.nan,
+            "damping_trend": float(res["damping_trend"]) if res["damping_trend"] is not None else np.nan,
+            "initial_level": float(res["initial_level"]),
+            "initial_trend": float(res["initial_trend"]) if res["initial_trend"] is not None else np.nan,
+            "initial_seasons": np.asarray(res["initial_seasons"], dtype=np.float64),
+        }
+
+    def forecast(self, steps: int = 1) -> np.ndarray:
+        return _core.ets_forecast_rs(
+            self._last_level,
+            self._last_trend,
+            self._last_season,
+            self._trend_code,
+            self._seasonal_code,
+            self._damped,
+            self._phi,
+            self._bias,
+            int(steps),
+        )
+
 
 class ets:
+    """
+    Holt-Winters Exponential Smoothing (ETS) univariate forecaster.
+
+    Supports additive and multiplicative trend/seasonality, damped trend, Box-Cox variance
+    stabilization with optional bias adjustment, and unified ``.fit(df)``,
+    ``.predict_in_sample()``, ``.forecast(H)``, and ``.cross_validate(...)`` workflows.
+
+    Uses a native Rust ETS smoother and exact-adjoint projected L-BFGS optimizer by default
+    (releasing the GIL for fast threaded cross-validation), with automatic fallback to
+    ``statsmodels.tsa.holtwinters.ExponentialSmoothing`` when statsmodels-specific optimizer
+    arguments (``method``, ``minimize_kwargs``, ``start_params``, or ``fit_kwargs``) are given.
+    """
+
     def __init__(
         self,
         target_col: str,
@@ -44,242 +114,313 @@ class ets:
         box_cox_biasadj: bool = False,
         fit_kwargs: Optional[dict] = None,
     ) -> None:
-        
         """
-        Holt-Winters Exponential Smoothing forecaster.
-
-        A thin wrapper around ``statsmodels.tsa.holtwinters.ExponentialSmoothing``.
+        Initialize the Holt-Winters Exponential Smoothing (``ets``) model.
 
         Parameters
         ----------
         target_col : str
-            Name of the target variable column.
-        trend : {"add", "mul", "additive", "multiplicative"} or None
-            Trend component type.
+            Name of the target time-series column in the input DataFrame.
+        trend : {"add", "mul", "additive", "multiplicative"} or None, default None
+            Type of trend component. ``None`` disables trend.
         damped_trend : bool, default False
-            Whether to damp the trend.  Only meaningful when ``trend`` is not `None`.
-        seasonal : {"add", "mul", "additive", "multiplicative"} or None
-            Seasonal component type.
-        seasonal_periods : int or None
-            Number of periods in a complete seasonal cycle — e.g. 12 for monthly data with an annual cycle.  Required when ``seasonal`` is not ``None``.
-        initialization_method : {"estimated", "heuristic", "legacy-heuristic", "known"} or None, default "estimated"
-            How to initialise the recursions.  When `"known"` is chosen, `initial_level` (and `initial_trend` / `initial_seasonal` where applicable) must also be provided.
+            Whether to damp the trend component (ignored when ``trend=None``).
+        seasonal : {"add", "mul", "additive", "multiplicative"} or None, default None
+            Type of seasonal component. ``None`` disables seasonality.
+        seasonal_periods : int or None, default None
+            Number of periods in a full seasonal cycle (required and ``>= 2`` when ``seasonal`` is set).
+        initialization_method : {"estimated", "heuristic", "legacy-heuristic", "known"}, default "estimated"
+            Method used to initialize level, trend, and seasonal states.
         initial_level : float or None, default None
-            Initial level value.  Required when `initialization_method=`"known"`.
+            Fixed initial level state (required when ``initialization_method="known"``).
         initial_trend : float or None, default None
-            Initial trend value.  Required when `initialization_method=`"known"` and the model has a trend component.
-        initial_seasonal : list or None, default None
-            Initial seasonal factors (length `seasonal_periods` or ``seasonal_periods - 1``).  Required when ``initialization_method="known"`` and the model is seasonal.
+            Fixed initial trend state (required when ``initialization_method="known"`` and ``trend`` is set).
+        initial_seasonal : list of float or None, default None
+            Fixed initial seasonal states of length ``seasonal_periods`` (required when
+            ``initialization_method="known"`` and ``seasonal`` is set).
         bounds : dict or None, default None
-            Parameter bounds passed to ``ExponentialSmoothing``, e.g. `{"smoothing_level": (0, 1)}`.
-        dates : array-like of datetime or None, default None
-            Datetime index for the series.  Inferred automatically when `endog` is a Pandas object with a `DatetimeIndex`.
+            Optional parameter bounds mapping keys (e.g. ``"smoothing_level"``, ``"smoothing_trend"``,
+            ``"smoothing_seasonal"``, ``"damping_trend"``) to ``(low, high)`` tuples.
+        dates : array-like or None, default None
+            Optional date index forwarded when using the statsmodels backend.
         freq : str or None, default None
-            Frequency of the time series (e.g. ``"M"``, ``"D"``).  Optional when `dates` is provided.
+            Optional pandas frequency string forwarded when using the statsmodels backend.
         missing : {"none", "drop", "raise"}, default "none"
-            How to handle ``NaN`` values in the input series.
+            How missing values in ``target_col`` are handled (``"raise"`` errors on NaNs; otherwise NaNs are dropped).
         optimized : bool, default True
-            Estimate smoothing parameters by maximising the log-likelihood.
+            Whether to numerically optimize smoothing (and initial) parameters by minimizing SSE.
         smoothing_level : float or None, default None
-            Fixed alpha value.  When set, this value is used directly and not optimised.
+            Fixed level smoothing parameter ``alpha`` in ``[0, 1]``. If ``None``, estimated during fit.
         smoothing_trend : float or None, default None
-            Fixed beta value.  Only used when the model has a trend component.
+            Fixed trend smoothing parameter ``beta`` in ``[0, 1]``. If ``None``, estimated during fit.
         smoothing_seasonal : float or None, default None
-            Fixed gamma value.  Only used when the model is seasonal.
+            Fixed seasonal smoothing parameter ``gamma`` in ``[0, 1]``. If ``None``, estimated during fit.
         damping_trend : float or None, default None
-            Fixed phi (damping) value.  Only used when ``damped_trend=True``.
+            Fixed trend damping parameter ``phi`` (typically in ``[0.8, 0.995]``). If ``None``, estimated when ``damped_trend=True``.
         remove_bias : bool, default False
-            Remove bias from forecast values by enforcing that the mean residual is zero.
+            Whether to adjust forecasts by the mean in-sample residual to remove bias.
         start_params : array-like or None, default None
-            Starting parameter values for the optimiser.
+            Optional optimizer starting values; triggers fallback to the statsmodels backend.
         method : str or None, default None
-            Optimisation method — one of `"L-BFGS-B"` (default), `"TNC"`, `"SLSQP"`, `"Powell"`, `"trust-constr"`, `"basinhopping"` (alias `"bh"`), or `"least_squares"` (alias `"ls"`).
+            Optional SciPy optimizer method name; triggers fallback to the statsmodels backend.
         minimize_kwargs : dict or None, default None
-            Extra keyword arguments forwarded to the chosen SciPy minimiser.
+            Optional keyword arguments for SciPy's minimizer; triggers fallback to the statsmodels backend.
         use_brute : bool, default True
-            Search for good starting values with a brute-force grid search before running the main optimiser.
-        box_cox : bool or float, optional
-            Whether to apply Box-Cox transformation to the target variable. If a float value is provided, it will be used as the lambda parameter for the Box-Cox transformation. If True, the lambda parameter will be estimated from the data.
+            Whether to run a coarse grid search to find good starting smoothing parameters before L-BFGS refinement.
+        box_cox : bool or float, default False
+            If ``True``, estimate a Box-Cox ``lambda`` automatically; if a float, apply Box-Cox with that fixed
+            ``lambda``; if ``False``, disable Box-Cox transformation.
         box_cox_biasadj : bool, default False
-            Bias adjustment when inverting the manual Box-Cox on forecasts.
+            Whether to apply variance-based bias adjustment when inverting Box-Cox forecasts and fitted values.
         fit_kwargs : dict or None, default None
-            Any additional keyword arguments forwarded verbatim to `ExponentialSmoothing.fit`.
-        
-        Returns
-        -------
-        ets
-            Fitted model object with a ``forecast`` method for making predictions and properties for information criteria scores (AIC, BIC, etc.)
+            Additional keyword arguments forwarded to ``ExponentialSmoothing.fit`` (triggers statsmodels backend).
         """
-
-        self.target_col    = target_col
+        self.target_col = target_col
         if isinstance(box_cox, bool):
             self.box_cox = box_cox
             self.lamda = None
         elif isinstance(box_cox, (float, int)):
             self.box_cox = True
-            self.lamda = box_cox
-        self.biasadj       = box_cox_biasadj
-        self.fit_kwargs    = fit_kwargs or {}
+            self.lamda = float(box_cox)
+        else:
+            raise TypeError("box_cox must be a bool or numeric lambda value.")
+        self.fitted_lamda = self.lamda
+        self.biasadj = box_cox_biasadj
+        self.fit_kwargs = dict(fit_kwargs) if fit_kwargs is not None else {}
 
         # ── ExponentialSmoothing constructor params ────────────────────────────
-        self.trend                = trend
-        self.damped_trend         = damped_trend
-        self.seasonal             = seasonal
-        self.seasonal_periods     = seasonal_periods
+        self.trend = trend
+        self.damped_trend = damped_trend
+        self.seasonal = seasonal
+        self.seasonal_periods = seasonal_periods
         self.initialization_method = initialization_method
-        self.initial_level        = initial_level
-        self.initial_trend        = initial_trend
-        self.initial_seasonal     = initial_seasonal
-        self.bounds               = bounds
-        self.dates                = dates
-        self.freq                 = freq
-        self.missing              = missing
+        self.initial_level = initial_level
+        self.initial_trend = initial_trend
+        self.initial_seasonal = initial_seasonal
+        self.bounds = bounds
+        self.dates = dates
+        self.freq = freq
+        self.missing = missing
 
         # ── ExponentialSmoothing.fit params ───────────────────────────────────
-        self.optimized          = optimized
-        self.smoothing_level    = smoothing_level
-        self.smoothing_trend    = smoothing_trend
+        self.optimized = optimized
+        self.smoothing_level = smoothing_level
+        self.smoothing_trend = smoothing_trend
         self.smoothing_seasonal = smoothing_seasonal
-        self.damping_trend      = damping_trend
-        self.remove_bias        = remove_bias
-        self.start_params       = start_params
-        self.method             = method
-        self.minimize_kwargs    = minimize_kwargs
-        self.use_brute          = use_brute
+        self.damping_trend = damping_trend
+        self.remove_bias = remove_bias
+        self.start_params = start_params
+        self.method = method
+        self.minimize_kwargs = minimize_kwargs
+        self.use_brute = use_brute
 
         # ── placeholders set during fit ────────────────────────────────────────
-        self.tuned_params   = None
-        self.actuals        = None
+        self.tuned_params = None
+        self.actuals = None
         self.prob_forecasts = None
 
     # ─────────────────────────────────────────────────────────────────────────
     # DATA PREPARATION
     # ─────────────────────────────────────────────────────────────────────────
 
-    def data_prep(self,
-                  df: pd.DataFrame
-                  ) -> pd.DataFrame:
+    def data_prep(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Apply preprocessing and return a cleaned DataFrame.
+        Extract the target series, handle missing values, and apply optional Box-Cox transformation.
 
         Parameters
         ----------
         df : pd.DataFrame
-                Input DataFrame containing just the target column.
+            Input DataFrame containing ``self.target_col``.
 
         Returns
         -------
         pd.DataFrame
+            Single-column DataFrame prepared for ETS estimation.
         """
-        dfc = df.copy()
+        dfc = df[[self.target_col]].copy()
+        if self.missing == "raise" and dfc[self.target_col].isna().any():
+            raise ValueError(f"Missing values found in '{self.target_col}' with missing='raise'.")
+        dfc = dfc.dropna()
 
-        self.orig_target = dfc[self.target_col].values # store for generating in sample residuals later
-        # ── manual Box-Cox ────────────────────────────────────────────────────
+        self.orig_target = dfc[self.target_col].to_numpy(dtype=np.float64, copy=True)
+        self.has_neg = bool(np.any(self.orig_target < 0))
+
         if self.box_cox:
-            self.is_zero = np.any(np.array(dfc[self.target_col]) < 1)
-            self.trans_data, self.lamda = box_cox_transform(
-                x=dfc[self.target_col], shift=self.is_zero,
+            self.is_zero = bool(np.any(self.orig_target < 1))
+            self.trans_data, self.fitted_lamda = box_cox_transform(
+                x=self.orig_target,
+                shift=self.is_zero,
                 box_cox_lmda=self.lamda,
             )
             dfc[self.target_col] = self.trans_data
 
-        return dfc[[self.target_col]].dropna()
+        return dfc
+
+    def _use_rust_backend(self) -> bool:
+        """Use native Rust ETS unless statsmodels-only optimizer options were explicitly set."""
+        return (
+            self.method is None
+            and self.minimize_kwargs is None
+            and not self.fit_kwargs
+            and self.start_params is None
+        )
 
     # ─────────────────────────────────────────────────────────────────────────
     # FIT
     # ─────────────────────────────────────────────────────────────────────────
 
-    def fit(self,
-            df: pd.DataFrame
-            ) -> None:
+    def fit(self, df: pd.DataFrame) -> "ets":
         """
-        Fit ``ExponentialSmoothing`` to the training data.
+        Fit Holt-Winters Exponential Smoothing to the training DataFrame.
 
         Parameters
         ----------
         df : pd.DataFrame
-            Training DataFrame containing the target column
-        
+            Training DataFrame containing ``self.target_col``.
+
         Returns
         -------
-        None
+        ets
+            Fitted model instance (``self``), with ``self.model_fit`` populated.
         """
+        model_df = self.data_prep(df)
+        self.y = model_df[self.target_col].to_numpy(dtype=np.float64, copy=False)
 
-        model_df  = self.data_prep(df)
-        self.y    = model_df[self.target_col].to_numpy()
+        # Resolve locally — never mutate self.* so copy() preserves user intent
+        _trend, trend_code = _norm_ets_component(self.trend, "trend")
+        _seasonal, seasonal_code = _norm_ets_component(self.seasonal, "seasonal")
 
-        # ── Resolve locally — never mutate self.* so copy() preserves user intent ─
-        #
-        # trend=None  →  trend-related fit params are meaningless; zero them out
-        #   • smoothing_trend  must be None  (no beta to optimise)
-        #   • damped_trend     must be False (no trend to damp)
-        #   • damping_trend    must be None  (no phi to optimise)
-        #   • initial_trend    must be None  (no initial trend state)
-        #
-        # seasonal=None  →  seasonal-related fit params are meaningless; zero them
-        #   • smoothing_seasonal must be None  (no gamma to optimise)
-        #   • seasonal_periods   must be None  (no cycle length needed)
-        #   • initial_seasonal   must be None  (no initial seasonal state)
-        #
-        # damped_trend=False  →  damping_trend must be None (no phi to optimise)
-        #
-        # These rules prevent statsmodels from raising errors when the parameter
-        # space is explored during hyperparameter optimisation and conflicting
-        # combinations are passed in.
+        _damped_trend = bool(self.damped_trend) if _trend is not None else False
+        _smoothing_trend = self.smoothing_trend if _trend is not None else None
+        _damping_trend = self.damping_trend if (_trend is not None and _damped_trend) else None
+        _initial_trend = self.initial_trend if _trend is not None else None
 
-        _trend    = self.trend
-        _seasonal = self.seasonal
-
-        # trend-related
-        _damped_trend      = self.damped_trend      if _trend     is not None else False
-        _smoothing_trend   = self.smoothing_trend   if _trend     is not None else None
-        _damping_trend     = self.damping_trend     if (_trend    is not None and _damped_trend) else None
-        _initial_trend     = self.initial_trend     if _trend     is not None else None
-
-        # seasonal-related
         _smoothing_seasonal = self.smoothing_seasonal if _seasonal is not None else None
-        _seasonal_periods   = self.seasonal_periods   if _seasonal is not None else None
-        _initial_seasonal   = self.initial_seasonal   if _seasonal is not None else None
+        _seasonal_periods = self.seasonal_periods if _seasonal is not None else None
+        _initial_seasonal = self.initial_seasonal if _seasonal is not None else None
 
-        # ── ExponentialSmoothing constructor kwargs ────────────────────────────
+        if _seasonal is not None and (_seasonal_periods is None or int(_seasonal_periods) < 2):
+            raise ValueError("seasonal_periods must be an integer >= 2 when seasonal is specified.")
+
+        # ── Fast native Rust ETS backend (releases GIL) ───────────────────────
+        if self._use_rust_backend():
+            init_str = (self.initialization_method or "estimated").strip().lower()
+            init_map = {
+                "estimated": 0,
+                "heuristic": 1,
+                "legacy-heuristic": 2,
+                "simple": 2,
+                "known": 3,
+            }
+            if init_str not in init_map:
+                raise ValueError(
+                    f"Unknown initialization_method='{self.initialization_method}'. "
+                    "Use 'estimated', 'heuristic', 'legacy-heuristic', or 'known'."
+                )
+            init_code = init_map[init_str]
+
+            if init_code == 3:
+                if self.initial_level is None:
+                    raise ValueError("initial_level must be provided when initialization_method='known'.")
+                if _trend is not None and _initial_trend is None:
+                    raise ValueError("initial_trend must be provided when initialization_method='known' and trend is set.")
+                if _seasonal is not None and _initial_seasonal is None:
+                    raise ValueError("initial_seasonal must be provided when initialization_method='known' and seasonal is set.")
+
+            bnds = self.bounds or {}
+            a_b = tuple(float(x) for x in bnds.get("smoothing_level", (0.0, 1.0)))
+            b_b = tuple(float(x) for x in bnds.get("smoothing_trend", (0.0, 1.0)))
+            g_b = tuple(float(x) for x in bnds.get("smoothing_seasonal", (0.0, 1.0)))
+            p_b = tuple(float(x) for x in bnds.get("damping_trend", (0.8, 0.995)))
+            enforce_coupled = not (
+                "smoothing_trend" in bnds or "smoothing_seasonal" in bnds
+            )
+
+            y_c = np.ascontiguousarray(self.y, dtype=np.float64)
+            known_s0 = [float(v) for v in _initial_seasonal] if _initial_seasonal is not None else None
+            if not hasattr(_core, "ets_fit_rs"):
+                raise RuntimeError(
+                    "Loaded 'peshbeen._core' binary does not contain 'ets_fit_rs'. "
+                    "Please restart your Python/Jupyter kernel (or ensure you are using the workspace .venv) "
+                    "so the newly compiled Rust extension is loaded."
+                )
+            res = _core.ets_fit_rs(
+                y_c,
+                int(trend_code),
+                bool(_damped_trend),
+                int(seasonal_code),
+                int(_seasonal_periods) if _seasonal_periods is not None else 0,
+                int(init_code),
+                bool(self.optimized),
+                bool(self.use_brute),
+                bool(self.remove_bias),
+                float(self.smoothing_level) if self.smoothing_level is not None else None,
+                float(_smoothing_trend) if _smoothing_trend is not None else None,
+                float(_smoothing_seasonal) if _smoothing_seasonal is not None else None,
+                float(_damping_trend) if _damping_trend is not None else None,
+                float(self.initial_level) if self.initial_level is not None else None,
+                float(_initial_trend) if _initial_trend is not None else None,
+                known_s0,
+                a_b,
+                b_b,
+                g_b,
+                p_b,
+                bool(enforce_coupled),
+            )
+            if res.get("ok", False):
+                self.model = None
+                self.model_fit = _RustETSResult(res, trend_code, seasonal_code, _damped_trend)
+                return self
+
+        # ── Statsmodels fallback (when custom SciPy optimizer kwargs are passed) ─
         hw_kwargs: dict = dict(
-            endog                 = self.y,
-            trend                 = _trend,
-            damped_trend          = _damped_trend,
-            seasonal              = _seasonal,
-            seasonal_periods      = _seasonal_periods,
-            initialization_method = self.initialization_method,
-            missing               = self.missing,
+            endog=self.y,
+            trend=_trend,
+            damped_trend=_damped_trend,
+            seasonal=_seasonal,
+            seasonal_periods=_seasonal_periods,
+            initialization_method=self.initialization_method,
+            missing=self.missing,
         )
-        # optional — only pass when explicitly set to avoid overriding statsmodels defaults
-        if self.initial_level  is not None: hw_kwargs["initial_level"]    = self.initial_level
-        if _initial_trend      is not None: hw_kwargs["initial_trend"]    = _initial_trend
-        if _initial_seasonal   is not None: hw_kwargs["initial_seasonal"] = _initial_seasonal
-        if self.bounds         is not None: hw_kwargs["bounds"]           = self.bounds
-        if self.dates          is not None: hw_kwargs["dates"]            = self.dates
-        if self.freq           is not None: hw_kwargs["freq"]             = self.freq
+        if self.initial_level is not None:
+            hw_kwargs["initial_level"] = self.initial_level
+        if _initial_trend is not None:
+            hw_kwargs["initial_trend"] = _initial_trend
+        if _initial_seasonal is not None:
+            hw_kwargs["initial_seasonal"] = _initial_seasonal
+        if self.bounds is not None:
+            hw_kwargs["bounds"] = self.bounds
+        if self.dates is not None:
+            # Slice dates safely to match cleaned/CV-sliced training length
+            hw_kwargs["dates"] = self.dates[:len(self.y)] if len(self.dates) >= len(self.y) else self.dates
+        if self.freq is not None:
+            hw_kwargs["freq"] = self.freq
 
         self.model = ExponentialSmoothing(**hw_kwargs)
 
-        # ── ExponentialSmoothing.fit kwargs ───────────────────────────────────
         fit_kw: dict = dict(
-            optimized    = self.optimized,
-            remove_bias  = self.remove_bias,
-            use_brute    = self.use_brute,
+            optimized=self.optimized,
+            remove_bias=self.remove_bias,
+            use_brute=self.use_brute,
         )
-        # optional smoothing coefficients — only pass when fixed by the user
-        # (resolved values already account for trend/seasonal being None)
-        if self.smoothing_level  is not None: fit_kw["smoothing_level"]    = self.smoothing_level
-        if _smoothing_trend      is not None: fit_kw["smoothing_trend"]    = _smoothing_trend
-        if _smoothing_seasonal   is not None: fit_kw["smoothing_seasonal"] = _smoothing_seasonal
-        if _damping_trend        is not None: fit_kw["damping_trend"]      = _damping_trend
-        if self.start_params     is not None: fit_kw["start_params"]       = self.start_params
-        if self.method           is not None: fit_kw["method"]             = self.method
-        if self.minimize_kwargs  is not None: fit_kw["minimize_kwargs"]    = self.minimize_kwargs
-        # merge with any extra user-supplied kwargs (fit_kwargs wins on conflict)
+        if self.smoothing_level is not None:
+            fit_kw["smoothing_level"] = self.smoothing_level
+        if _smoothing_trend is not None:
+            fit_kw["smoothing_trend"] = _smoothing_trend
+        if _smoothing_seasonal is not None:
+            fit_kw["smoothing_seasonal"] = _smoothing_seasonal
+        if _damping_trend is not None:
+            fit_kw["damping_trend"] = _damping_trend
+        if self.start_params is not None:
+            fit_kw["start_params"] = self.start_params
+        if self.method is not None:
+            fit_kw["method"] = self.method
+        if self.minimize_kwargs is not None:
+            fit_kw["minimize_kwargs"] = self.minimize_kwargs
         fit_kw.update(self.fit_kwargs)
 
         self.model_fit = self.model.fit(**fit_kw)
+        return self
 
     # ─────────────────────────────────────────────────────────────────────────
     # predict_in_sample
@@ -287,62 +428,67 @@ class ets:
 
     def predict_in_sample(self) -> np.ndarray:
         """
-        Generate in-sample predictions and residuals for the training data. This can be useful for diagnostic purposes, such as checking for patterns in the residuals or calculating in-sample performance metrics.
+        Generate in-sample fitted values and residuals on the original target scale.
 
         Returns
         -------
         np.ndarray
-            In-sample fitted values and residuals for the training data.
+            In-sample fitted values aligned with training observations.
         """
-
-        # if .fit has not been called yet, error out
         if not hasattr(self, "model_fit"):
             raise ValueError("Model has not been fitted yet. Call .fit() before predict_in_sample().")
 
-        fitted_values = self.model_fit.fittedvalues
-        fit_len = len(fitted_values)
-        self.in_samp_resids = self.y - fitted_values
-        if not self.box_cox:
-            self.fitted_values = self.orig_target[-fit_len:] + self.in_samp_resids # start with original target values and add residuals to get fitted values in original scale (after all transformations are inverted in the correct order below)
-            
-        else:
-            bc_fitted= self.trans_data[-fit_len:] + self.in_samp_resids
-            self.fitted_values = back_box_cox_transform(
-                y_pred=bc_fitted, lmda=self.lamda,
-                shift=self.is_zero)
-            self.in_samp_resids = self.orig_target[-fit_len:] - self.fitted_values
-        # add NaNs for the initial periods where fitted values are not available due to lag features        if fit_len < len(self.orig_target):
-        self.fitted_values = np.concatenate([np.repeat(np.nan, len(self.orig_target) - fit_len), self.fitted_values])
+        fitted_model = np.asarray(self.model_fit.fittedvalues, dtype=np.float64)
+        fit_len = len(fitted_model)
+        resid_model = self.y[-fit_len:] - fitted_model
 
+        if not self.box_cox:
+            fitted_valid = self.orig_target[-fit_len:] - resid_model
+            self.in_samp_resids = self.orig_target[-fit_len:] - fitted_valid
+        else:
+            lmda = getattr(self, "fitted_lamda", self.lamda)
+            bc_fitted = np.asarray(self.trans_data[-fit_len:], dtype=np.float64) - resid_model
+            if lmda is not None and lmda > 0:
+                bc_fitted = np.maximum(bc_fitted, -1.0 / lmda + 1e-6)
+            elif lmda is not None and lmda < 0:
+                bc_fitted = np.minimum(bc_fitted, -1.0 / lmda - 1e-6)
+            fitted_valid = back_box_cox_transform(
+                y_pred=bc_fitted,
+                lmda=lmda,
+                shift=self.is_zero,
+                box_cox_biasadj=self.biasadj,
+            )
+            self.in_samp_resids = self.orig_target[-fit_len:] - fitted_valid
+
+        if fit_len < len(self.orig_target):
+            self.fitted_values = np.concatenate(
+                [np.full(len(self.orig_target) - fit_len, np.nan), fitted_valid]
+            )
+        else:
+            self.fitted_values = fitted_valid
+        return self.fitted_values
 
     # ─────────────────────────────────────────────────────────────────────────
-    # INFORMATION CRITERIA  (delegated to statsmodels fitted result)
+    # INFORMATION CRITERIA
     # ─────────────────────────────────────────────────────────────────────────
 
     @property
     def aic(self) -> float:
         """Akaike Information Criterion."""
-        return self.model_fit.aic
+        return float(self.model_fit.aic)
 
     @property
     def aicc(self) -> float:
         """Corrected AIC."""
-        return self.model_fit.aicc
+        return float(self.model_fit.aicc)
 
     @property
     def bic(self) -> float:
         """Bayesian Information Criterion."""
-        return self.model_fit.bic
+        return float(self.model_fit.bic)
 
-    # @property
-    # def hqc(self) -> float:
-    #     """Hannan-Quinn Criterion (computed from fitted log-likelihood)."""
-    #     llf = self.model_fit.llf
-    #     k   = self.model_fit.df_model
-    #     n   = len(self.y)
-    #     return -2 * llf + 2 * k * np.log(np.log(n))
-
-    def copy(self):
+    def copy(self) -> "ets":
+        """Return a deep copy of this ``ets`` forecaster."""
         return copy.deepcopy(self)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -362,29 +508,40 @@ class ets:
         H : int
             Forecast horizon.
         exog : pd.DataFrame or None
-            Accepted for API consistency with other models but silently ignored — ETS forecasts do not use exogenous variables.
+            Accepted for API consistency with other models; ETS does not use exogenous variables.
 
         Returns
         -------
         np.ndarray
-            Forecast values of length `H`.
+            Forecast values of length ``H``.
         """
-        forecasts = np.array(self.model_fit.forecast(H))
+        if not hasattr(self, "model_fit"):
+            raise ValueError("Model has not been fitted yet. Call .fit() before forecast().")
 
-        # ── non-negativity ────────────────────────────────────────────────────
-        forecasts = np.array([max(0, x) for x in forecasts])
+        forecasts = np.asarray(self.model_fit.forecast(H), dtype=np.float64)
 
-        # ── invert manual Box-Cox ─────────────────────────────────────────────
+        # 1. Invert Box-Cox (with safe domain clamp before any non-negativity clipping)
         if self.box_cox:
+            lmda = getattr(self, "fitted_lamda", self.lamda)
+            if lmda is not None and lmda > 0:
+                forecasts = np.maximum(forecasts, -1.0 / lmda + 1e-6)
+            elif lmda is not None and lmda < 0:
+                forecasts = np.minimum(forecasts, -1.0 / lmda - 1e-6)
             forecasts = back_box_cox_transform(
-                y_pred=forecasts, lmda=self.lamda,
-                shift=self.is_zero, box_cox_biasadj=self.biasadj,
+                y_pred=forecasts,
+                lmda=lmda,
+                shift=self.is_zero,
+                box_cox_biasadj=self.biasadj,
             )
+
+        # 2. Non-negativity only for non-negative training targets
+        if not getattr(self, "has_neg", False):
+            forecasts = np.maximum(forecasts, 0.0)
 
         return forecasts
 
     # ─────────────────────────────────────────────────────────────────────────
-    # CROSS-VALIDATION  (identical signature and logic to arima.cross_validate)
+    # CROSS-VALIDATION
     # ─────────────────────────────────────────────────────────────────────────
 
     def cross_validate(
@@ -396,36 +553,44 @@ class ets:
         step_size: int = 1,
         h_split_point: Optional[int] = None,
         n_jobs: int = 1,
-    ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    ) -> pd.DataFrame:
         """
-        Run time-series cross-validation.
+        Run expanding-window time-series cross-validation.
 
         Parameters
         ----------
         df : pd.DataFrame
-            Full dataset
+            Input time-series DataFrame containing ``self.target_col``.
         cv_split : int
-            Number of CV folds.
+            Number of cross-validation folds.
         test_size : int
-            Test window size per fold.
+            Forecast horizon (number of steps) evaluated in each fold.
         metrics : list of callable
-            Metric functions (e.g. ``[MAE, RMSE]``) used to evaluate forecast accuracy across folds. Call ``.cv_summary()`` after cross-validation to retrieve the aggregated scores.
+            Evaluation metric functions (e.g. ``[WMAPE, MAE, RMSE]``). Scale-dependent metrics
+            (``MASE``, ``SMAE``, ``SRMSE``, ``RMSSE``) automatically receive ``y_train``.
         step_size : int, default 1
-            Step size to advance the test window each fold.
+            Number of observations to advance between consecutive folds.
         h_split_point : int or None, default None
-            Split the test window into two sub-horizons for separate short- and long-term evaluation.
+            Optional horizon split point (``0 < h_split_point < test_size``) to also report
+            early (``1..h_split_point``) vs late (``h_split_point+1..test_size``) horizon scores
+            in ``self.cv_summary``.
         n_jobs : int, default 1
-            Number of parallel workers across independent CV folds (``-1`` uses all CPUs).
-            Uses process workers when ``n_jobs != 1`` because statsmodels ETS runs SciPy optimization under the GIL.
+            Number of parallel workers for CV folds (``-1`` uses all available CPUs).
 
         Returns
         -------
-        overall_performance : pd.DataFrame and cv_predictions : pd.DataFrame
-            Summary DataFrame with mean metric scores across folds, and (optionally) a fold-level DataFrame with true vs. predicted values for each fold.
+        pd.DataFrame
+            Fold-level out-of-sample predictions with columns ``cutoff``, ``fold_index``,
+            ``horizon``, ``split``, ``y_true``, and ``y_pred``. Aggregate scores are stored in
+            ``self.cv_summary``.
         """
-        tscv = SplitTimeSeries(
-            n_splits=cv_split, test_size=test_size, step_size=step_size
-        )
+        if h_split_point is not None:
+            if not isinstance(h_split_point, int) or isinstance(h_split_point, bool) or not (0 < h_split_point < test_size):
+                raise ValueError(
+                    f"h_split_point must be an int with 0 < h_split_point < test_size ({test_size}), got {h_split_point}."
+                )
+
+        tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
         splits = list(tscv.split(df))
         metrics_dict = {m.__name__: [] for m in metrics}
         if h_split_point is not None:
@@ -435,28 +600,25 @@ class ets:
         def _run_fold(fold_args, fold_model):
             idx, train_index, test_index = fold_args
             train, test = df.iloc[train_index], df.iloc[test_index]
-            x_test = test.drop(columns=[self.target_col])
-            y_test = np.array(test[self.target_col])
-
+            y_test = test[self.target_col].to_numpy()
+            y_train = train[self.target_col].to_numpy()
             fold_model.fit(train)
-            bb_forecast = np.array(fold_model.forecast(test_size, x_test))
+            bb_forecast = fold_model.forecast(test_size)
 
             m_vals = [
-                m(y_test, bb_forecast, train[self.target_col])
-                if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]
+                m(y_test, bb_forecast, y_train)
+                if m.__name__ in ("MASE", "SMAE", "SRMSE", "RMSSE")
                 else m(y_test, bb_forecast)
                 for m in metrics
             ]
             m1_vals, m2_vals = [], []
-            if h_split_point is not None and isinstance(h_split_point, int):
+            if h_split_point is not None:
                 y_test_1, y_test_2 = y_test[:h_split_point], y_test[h_split_point:]
-                bb_forecast_1, bb_forecast_2 = (
-                    bb_forecast[:h_split_point], bb_forecast[h_split_point:]
-                )
+                bb_forecast_1, bb_forecast_2 = bb_forecast[:h_split_point], bb_forecast[h_split_point:]
                 for m in metrics:
-                    if m.__name__ in ["MASE", "SMAE", "SRMSE", "RMSSE"]:
-                        m1_vals.append(m(y_test_1, bb_forecast_1, np.array(train[self.target_col])))
-                        m2_vals.append(m(y_test_2, bb_forecast_2, np.array(train[self.target_col])))
+                    if m.__name__ in ("MASE", "SMAE", "SRMSE", "RMSSE"):
+                        m1_vals.append(m(y_test_1, bb_forecast_1, y_train))
+                        m2_vals.append(m(y_test_2, bb_forecast_2, y_train))
                     else:
                         m1_vals.append(m(y_test_1, bb_forecast_1))
                         m2_vals.append(m(y_test_2, bb_forecast_2))
@@ -472,10 +634,10 @@ class ets:
             return m_vals, m1_vals, m2_vals, split_df, fold_model
 
         fold_items = [(idx, tr_i, te_i) for idx, (tr_i, te_i) in enumerate(splits)]
+        template = copy.deepcopy(self)
         if _resolve_n_jobs(n_jobs) <= 1 or len(fold_items) <= 1:
-            fold_outputs = [_run_fold(item, self) for item in fold_items]
+            fold_outputs = [_run_fold(item, copy.deepcopy(template)) for item in fold_items]
         else:
-            template = copy.deepcopy(self)
             prefer = "threads" if _prefer_threads_for_model(self) else "processes"
             fold_outputs = _run_parallel(
                 lambda item: _run_fold(item, copy.deepcopy(template)),
@@ -483,13 +645,14 @@ class ets:
                 n_jobs=n_jobs,
                 prefer=prefer,
             )
+        if fold_outputs:
             self.__dict__.update(fold_outputs[-1][4].__dict__)
 
         cv_frames = []
         for m_vals, m1_vals, m2_vals, split_df, _ in fold_outputs:
             for m, v in zip(metrics, m_vals):
                 metrics_dict[m.__name__].append(v)
-            if h_split_point is not None and isinstance(h_split_point, int):
+            if h_split_point is not None:
                 for m, v1, v2 in zip(metrics, m1_vals, m2_vals):
                     metrics_dict1[m.__name__].append(v1)
                     metrics_dict2[m.__name__].append(v2)
@@ -501,30 +664,42 @@ class ets:
             [[m.__name__, np.mean(metrics_dict[m.__name__])] for m in metrics],
             columns=["eval_metric", "overall_score"],
         )
-
-        if h_split_point is not None and isinstance(h_split_point, int):
+        if h_split_point is not None:
             perf_1_df = pd.DataFrame(
                 [[m.__name__, np.mean(metrics_dict1[m.__name__])] for m in metrics],
                 columns=["eval_metric", f"1-{h_split_point}"],
             )
             perf_2_df = pd.DataFrame(
                 [[m.__name__, np.mean(metrics_dict2[m.__name__])] for m in metrics],
-                columns=["eval_metric", f"{h_split_point+1}-{test_size}"],
+                columns=["eval_metric", f"{h_split_point + 1}-{test_size}"],
             )
-            overall_performance = (
-                overall_performance
-                .merge(perf_1_df, on="eval_metric")
-                .merge(perf_2_df, on="eval_metric")
+            overall_performance = overall_performance.merge(perf_1_df, on="eval_metric").merge(
+                perf_2_df, on="eval_metric"
             )
 
         self.cv_summary = overall_performance
         return cv_df_
 
-    # a name for the class that is more descriptive of its purpose
-    def get_name(self):
+    def get_name(self) -> str:
+        """Return the canonical model identifier ``'ets'``."""
         return "ets"
-    
-    def set_params(self, params: Optional[Dict[str, Any]] = None, **kwargs):
+
+    def set_params(self, params: Optional[Dict[str, Any]] = None, **kwargs) -> "ets":
+        """
+        Update model hyperparameters in place and return ``self``.
+
+        Parameters
+        ----------
+        params : dict or None, default None
+            Dictionary of parameter names and new values.
+        **kwargs
+            Additional parameter overrides as keyword arguments.
+
+        Returns
+        -------
+        ets
+            Updated model instance (``self``).
+        """
         updates = {}
         if params is not None:
             if not isinstance(params, dict):
@@ -538,7 +713,7 @@ class ets:
             "bounds", "dates", "freq", "missing",
             "optimized", "smoothing_level", "smoothing_trend", "smoothing_seasonal",
             "damping_trend", "remove_bias", "start_params", "method", "minimize_kwargs",
-            "use_brute", "box_cox", "box_cox_biasadj", "fit_kwargs"
+            "use_brute", "box_cox", "box_cox_biasadj", "fit_kwargs",
         }
         unknown = set(updates) - allowed
         if unknown:
@@ -548,12 +723,15 @@ class ets:
             if k == "box_cox_biasadj":
                 self.biasadj = v
             elif k == "box_cox":
-                if isinstance(v, (float, int)):
-                    self.box_cox = True
-                    self.lamda = v
-                else:
+                if isinstance(v, bool):
                     self.box_cox = v
                     self.lamda = None
+                elif isinstance(v, (float, int)):
+                    self.box_cox = True
+                    self.lamda = float(v)
+                else:
+                    raise TypeError("box_cox must be a bool or numeric lambda value.")
+                self.fitted_lamda = self.lamda
             else:
                 setattr(self, k, v)
         return self

@@ -27,6 +27,7 @@ fn e_step_var_core(
     pi: &Array1<f64>,
     a: &Array2<f64>,
     collect_xi: bool,
+    is_diag: bool,
 ) -> (VarEStepOut, Option<Array3<f64>>) {
     let t_len = x.nrows();
     let p_len = x.ncols();
@@ -46,8 +47,34 @@ fn e_step_var_core(
     let mut fitted = Array3::<f64>::zeros((n_states, t_len, d_len));
     let mut diff_vec = vec![0.0_f64; d_len];
     let mut z_vec = vec![0.0_f64; d_len];
+    let mut inv_diag = vec![0.0_f64; d_len];
 
     for s in 0..n_states {
+        if is_diag {
+            // O(D) fast path for diagonal covariance
+            let mut log_det = 0.0_f64;
+            for d in 0..d_len {
+                let v = covs[(s, d, d)].max(1e-12);
+                log_det += v.ln();
+                inv_diag[d] = 1.0 / v;
+            }
+            let const_term = -0.5 * ((d_len as f64) * LOG_2PI + log_det);
+            for t in 0..t_len {
+                let mut quad = 0.0_f64;
+                for d in 0..d_len {
+                    let mut mu = 0.0_f64;
+                    for k in 0..p_len {
+                        mu += x[(t, k)] * coeffs[(s, k, d)];
+                    }
+                    fitted[(s, t, d)] = mu;
+                    let diff = y[(t, d)] - mu;
+                    quad += diff * diff * inv_diag[d];
+                }
+                log_b[(s, t)] = const_term - 0.5 * quad;
+            }
+            continue;
+        }
+
         // Factorize covariance once per state using Cholesky (with PSD clip fallback)
         let mut cov_mat = DMatrix::<f64>::zeros(d_len, d_len);
         for i in 0..d_len {
@@ -245,9 +272,10 @@ pub fn ms_var_em_fit<'py>(
         let mut resid_row = vec![0.0_f64; d_len];
         let mut raw_cov = DMatrix::<f64>::zeros(d_len, d_len);
         let mut state_covs = vec![DMatrix::<f64>::zeros(d_len, d_len); n_states];
+        let mut state_w_sums = vec![0.0_f64; n_states];
 
         for it in 0..n_iter {
-            let (est, _) = e_step_var_core(&x_view, &y_view, &coeffs, &covs, &pi, &a, false);
+            let (est, _) = e_step_var_core(&x_view, &y_view, &coeffs, &covs, &pi, &a, false, is_diag);
             last_ll = est.loglik;
             last_log_forward = est.log_forward;
             last_log_backward = est.log_backward;
@@ -279,6 +307,7 @@ pub fn ms_var_em_fit<'py>(
             }
 
             // M-step: weighted multi-output ridge regression and covariance update
+            let mut total_w_sum = 0.0_f64;
             for s in 0..n_states {
                 let mut w_sum = 0.0_f64;
                 for t in 0..t_len {
@@ -286,6 +315,8 @@ pub fn ms_var_em_fit<'py>(
                     w_buf[t] = w_val;
                     w_sum += w_val;
                 }
+                state_w_sums[s] = w_sum;
+                total_w_sum += w_sum;
                 for t in 0..t_len {
                     w_buf[t] /= w_sum;
                 }
@@ -319,41 +350,57 @@ pub fn ms_var_em_fit<'py>(
                 }
 
                 raw_cov.fill(0.0);
-                let mut norm_w_sum = 0.0_f64;
-                for t in 0..t_len {
-                    let wt = w_buf[t];
-                    norm_w_sum += wt;
-                    for d_idx in 0..d_len {
-                        let mut mu = 0.0_f64;
-                        for k in 0..p_len {
-                            mu += x_view[(t, k)] * coeffs[(s, k, d_idx)];
+                if is_diag {
+                    // O(T * D) diagonal covariance update (skips O(D^3) eigendecomposition)
+                    for t in 0..t_len {
+                        let wt = w_buf[t];
+                        for d_idx in 0..d_len {
+                            let mut mu = 0.0_f64;
+                            for k in 0..p_len {
+                                mu += x_view[(t, k)] * coeffs[(s, k, d_idx)];
+                            }
+                            let r = y_view[(t, d_idx)] - mu;
+                            raw_cov[(d_idx, d_idx)] += wt * r * r;
                         }
-                        resid_row[d_idx] = y_view[(t, d_idx)] - mu;
                     }
                     for i in 0..d_len {
-                        let wri = wt * resid_row[i];
-                        for j in i..d_len {
-                            raw_cov[(i, j)] += wri * resid_row[j];
+                        raw_cov[(i, i)] = raw_cov[(i, i)].max(var_floor);
+                    }
+                    state_covs[s].copy_from(&raw_cov);
+                } else {
+                    for t in 0..t_len {
+                        let wt = w_buf[t];
+                        for d_idx in 0..d_len {
+                            let mut mu = 0.0_f64;
+                            for k in 0..p_len {
+                                mu += x_view[(t, k)] * coeffs[(s, k, d_idx)];
+                            }
+                            resid_row[d_idx] = y_view[(t, d_idx)] - mu;
+                        }
+                        for i in 0..d_len {
+                            let wri = wt * resid_row[i];
+                            for j in i..d_len {
+                                raw_cov[(i, j)] += wri * resid_row[j];
+                            }
                         }
                     }
-                }
-                let eff_df = (norm_w_sum - (p_len as f64)).max(1.0);
-                for i in 0..d_len {
-                    for j in i..d_len {
-                        let val = raw_cov[(i, j)] / eff_df;
-                        raw_cov[(i, j)] = val;
-                        raw_cov[(j, i)] = val;
+                    for i in 0..d_len {
+                        for j in (i + 1)..d_len {
+                            raw_cov[(j, i)] = raw_cov[(i, j)];
+                        }
                     }
+                    state_covs[s] = symmetric_eigen_clip(&raw_cov, var_floor);
                 }
-                state_covs[s] = symmetric_eigen_clip(&raw_cov, var_floor);
             }
 
             if !switching_cov {
+                // Occupancy-weighted pooled MLE covariance across regimes
                 let mut mean_cov = DMatrix::<f64>::zeros(d_len, d_len);
+                let inv_tot = 1.0 / total_w_sum.max(1e-12);
                 for s in 0..n_states {
-                    mean_cov += &state_covs[s];
+                    let frac = state_w_sums[s] * inv_tot;
+                    mean_cov += &state_covs[s] * frac;
                 }
-                mean_cov /= n_states as f64;
                 for s in 0..n_states {
                     for i in 0..d_len {
                         for j in 0..d_len {
@@ -375,11 +422,21 @@ pub fn ms_var_em_fit<'py>(
                 }
             }
 
+            log_likelihoods.push(last_ll);
             if it > 10 && (last_ll - prev_ll).abs() < tol {
                 break;
             }
-            log_likelihoods.push(last_ll);
             prev_ll = last_ll;
+        }
+
+        // Refresh E-step quantities on final converged M-step parameters so outputs are self-consistent
+        if n_iter > 0 {
+            let (est, _) = e_step_var_core(&x_view, &y_view, &coeffs, &covs, &pi, &a, false, is_diag);
+            last_ll = est.loglik;
+            last_log_forward = est.log_forward;
+            last_log_backward = est.log_backward;
+            last_posterior = est.gamma;
+            last_fitted = est.fitted;
         }
 
         (
@@ -436,7 +493,7 @@ pub fn ms_var_e_step_log<'py>(
     let a_arr = a.as_array().to_owned();
 
     let (est, xi_opt) = py.allow_threads(|| {
-        e_step_var_core(&x_view, &y_view, &coeffs_arr, &covs_arr, &pi_arr, &a_arr, true)
+        e_step_var_core(&x_view, &y_view, &coeffs_arr, &covs_arr, &pi_arr, &a_arr, true, false)
     });
 
     (

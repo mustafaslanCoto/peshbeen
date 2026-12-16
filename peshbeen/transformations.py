@@ -8,8 +8,6 @@ import numpy as np
 # from numba import jit
 from scipy.stats import boxcox
 from scipy.special import inv_boxcox
-import warnings
-warnings.filterwarnings("ignore")
 import peshbeen._core as _core
 
 #------------------------------------------------------------------------------

@@ -6,24 +6,16 @@ from typing import List, Dict, Optional, Callable, Tuple, Any, Union
 import time
 import copy
 import warnings
-warnings.filterwarnings("ignore")
 
 import numpy as np
 import pandas as pd
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from sklearn.compose import ColumnTransformer
 
-from peshbeen.transformations import (
-    box_cox_transform,
-    back_box_cox_transform,
-    rolling_quantile,
-    expanding_mean,
-    expanding_std,
-    expanding_quantile,
-)
+from ..transformations import box_cox_transform, back_box_cox_transform, rolling_quantile, expanding_mean, expanding_std, expanding_quantile
 from ..model_selection import SplitTimeSeries
 from ..statstools import lr_trend_model, forecast_trend
-from ..helpers import _run_parallel, _prefer_threads_for_model, _resolve_n_jobs
+from ..helpers import undiff_ts, invert_seasonal_diff, _run_parallel, _prefer_threads_for_model, _resolve_n_jobs
 import peshbeen._core as _core
 
 
@@ -124,6 +116,9 @@ class arima:
         elif isinstance(box_cox, (float, int)):
             self.box_cox = True
             self.lamda = float(box_cox)
+        else:
+            raise TypeError("box_cox must be a bool or numeric lambda value.")
+        self.fitted_lamda = self.lamda
         self.biasadj = box_cox_biasadj
 
         # ── trend ─────────────────────────────────────────────────────────────
@@ -222,58 +217,43 @@ class arima:
         return reg_diff, full_diff
 
     def _integrate_differencing(self, w_forecast: np.ndarray, H: int) -> np.ndarray:
-        """Invert seasonal and regular differencing to recover target scale."""
-        # Step 1: Invert seasonal differencing (1 - B^s)^D
-        # Since w_t = y^(d)_t - y^(d)_{t-s}, reconstruct y^(d)_{T+h} = w_{T+h} + y^(d)_{T+h-s}
-        reg_pred = list(self._w_reg)
-        w_list = list(w_forecast)
-        for h in range(H):
-            val = w_list[h]
-            if self.D > 0 and self.s > 1:
-                val += reg_pred[-self.s]
-            reg_pred.append(val)
-        y_reg_pred = reg_pred[-H:]
-
+        """Invert seasonal (1 - B^s)^D and regular (1 - B)^d differencing for arbitrary d, D >= 0."""
+        curr = np.asarray(w_forecast, dtype=np.float64)[:H].copy()
+        # Step 1: Invert seasonal differencing (1 - B^s)^D from highest order down to 0
+        if self.D > 0 and self.s > 1:
+            for k in range(self.D - 1, -1, -1):
+                orig_k = self._diff_series(self._w_reg, lag=self.s, order=k) if k > 0 else self._w_reg
+                curr = invert_seasonal_diff(orig_k, curr, self.s)
         # Step 2: Invert regular differencing (1 - B)^d
-        # Since y^(d)_t = y_t - y_{t-1}, reconstruct y_{T+h} = y^(d)_{T+h} + y_{T+h-1}
-        y_recon = list(self._raw_y)
-        for h in range(H):
-            val = y_reg_pred[h]
-            if self.d > 0:
-                val += y_recon[-1]
-            y_recon.append(val)
-        return np.array(y_recon[-H:], dtype=np.float64)
+        if self.d > 0:
+            curr = undiff_ts(self._raw_y, curr, self.d)
+        return np.asarray(curr, dtype=np.float64)
 
     def _expand_arma_polynomials(self, arma_params: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Expand non-seasonal and seasonal AR/MA parameters into composite lag polynomials phi*(B) and theta*(B)."""
+        eff_P = self.P if self.s > 1 else 0
+        eff_Q = self.Q if self.s > 1 else 0
         idx = 0
-        # Non-seasonal AR polynomial: phi(B) = 1 - phi_1*B - ... - phi_p*B^p
-        # Negative signs reflect moving AR terms to the LHS of phi*(B) u_t = theta*(B) eps_t
         ar_nonseas = np.array([1.0] + [-arma_params[idx + i] for i in range(self.p)], dtype=np.float64)
         idx += self.p
 
-        # Non-seasonal MA polynomial: theta(B) = 1 + theta_1*B + ... + theta_q*B^q
         ma_nonseas = np.array([1.0] + [arma_params[idx + j] for j in range(self.q)], dtype=np.float64)
         idx += self.q
 
-        # Seasonal AR polynomial: Phi(B^s) = 1 - Phi_1*B^s - ... - Phi_P*B^(P*s)
-        # Convolving coefficient arrays multiplies the polynomials: phi*(B) = phi(B) * Phi(B^s)
-        if self.P > 0 and self.s > 1:
-            poly_P = np.zeros(self.P * self.s + 1, dtype=np.float64)
+        if eff_P > 0:
+            poly_P = np.zeros(eff_P * self.s + 1, dtype=np.float64)
             poly_P[0] = 1.0
-            for i in range(self.P):
+            for i in range(eff_P):
                 poly_P[(i + 1) * self.s] = -arma_params[idx + i]
             ar_poly = np.convolve(ar_nonseas, poly_P)
-            idx += self.P
+            idx += eff_P
         else:
             ar_poly = ar_nonseas
 
-        # Seasonal MA polynomial: Theta(B^s) = 1 + Theta_1*B^s + ... + Theta_Q*B^(Q*s)
-        # Convolving coefficient arrays multiplies the polynomials: theta*(B) = theta(B) * Theta(B^s)
-        if self.Q > 0 and self.s > 1:
-            poly_Q = np.zeros(self.Q * self.s + 1, dtype=np.float64)
+        if eff_Q > 0:
+            poly_Q = np.zeros(eff_Q * self.s + 1, dtype=np.float64)
             poly_Q[0] = 1.0
-            for j in range(self.Q):
+            for j in range(eff_Q):
                 poly_Q[(j + 1) * self.s] = arma_params[idx + j]
             ma_poly = np.convolve(ma_nonseas, poly_Q)
         else:
@@ -283,10 +263,11 @@ class arima:
 
     def _expand_polynomials(self, params: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float, Optional[np.ndarray]]:
         """Expand full parameter vector into discrete AR/MA lag polynomials, intercept c, and exogenous beta."""
+        eff_P = self.P if self.s > 1 else 0
+        eff_Q = self.Q if self.s > 1 else 0
         ar_poly, ma_poly = self._expand_arma_polynomials(params)
-        idx = self.p + self.q + self.P + self.Q
+        idx = self.p + self.q + eff_P + eff_Q
 
-        # Extract optional drift/intercept c and exogenous regression coefficients beta
         intercept = float(params[idx]) if self.include_constant else 0.0
         if self.include_constant:
             idx += 1
@@ -359,15 +340,18 @@ class arima:
             dfc = self.create_encoded_features(dfc)
 
         if self.target_col is None or self.target_col not in dfc.columns:
-            return dfc.dropna()
+            return dfc
 
-        self.orig_target = dfc[self.target_col].values
+        # Drop rows with missing target/base inputs before Box-Cox and trend estimation
+        dfc = dfc.dropna()
+        self.orig_target = dfc[self.target_col].to_numpy(dtype=np.float64, copy=True)
+        self.has_neg = bool(np.any(self.orig_target < 0))
 
         # ── Box-Cox ───────────────────────────────────────────────────────────
         if self.box_cox:
-            self.is_zero = bool(np.any(np.array(dfc[self.target_col]) < 1))
-            self.trans_data, self.lamda = box_cox_transform(
-                x=dfc[self.target_col], shift=self.is_zero, box_cox_lmda=self.lamda
+            self.is_zero = bool(np.any(self.orig_target < 1))
+            self.trans_data, self.fitted_lamda = box_cox_transform(
+                x=self.orig_target, shift=self.is_zero, box_cox_lmda=self.lamda
             )
             dfc[self.target_col] = self.trans_data
 
@@ -399,19 +383,33 @@ class arima:
 
             dfc[self.target_col] = dfc[self.target_col] - self.trend_vals
 
+        # Snapshot full pre-lag-transform target series for consistent expanding_* evaluation in forecast()
+        self._y_hist = dfc[self.target_col].dropna().to_numpy(dtype=np.float64, copy=True)
+
         # ── Lag transforms ────────────────────────────────────────────────────
         if self.lag_transform is not None:
+            tf_cols = {}
+            target_s = dfc[self.target_col]
             for func in self.lag_transform:
                 if isinstance(func, (expanding_std, expanding_mean)):
-                    dfc[f"{func.__class__.__name__}_shift_{func.shift}"] = func(dfc[self.target_col]).values
+                    col_name = f"{func.__class__.__name__}_shift_{func.shift}"
                 elif isinstance(func, expanding_quantile):
-                    dfc[f"{func.__class__.__name__}_shift_{func.shift}_q{func.quantile}"] = func(dfc[self.target_col]).values
+                    col_name = f"{func.__class__.__name__}_shift_{func.shift}_q{func.quantile}"
                 elif isinstance(func, rolling_quantile):
-                    dfc[f"{func.__class__.__name__}_{func.window_size}_shift_{func.shift}_q{func.quantile}"] = func(dfc[self.target_col]).values
+                    col_name = f"{func.__class__.__name__}_{func.window_size}_shift_{func.shift}_q{func.quantile}"
                 else:
-                    dfc[f"{func.__class__.__name__}_{func.window_size}_shift_{func.shift}"] = func(dfc[self.target_col]).values
+                    col_name = f"{func.__class__.__name__}_{func.window_size}_shift_{func.shift}"
+                tf_cols[col_name] = np.asarray(func(target_s), dtype=np.float64)
+            if tf_cols:
+                dfc = pd.concat([dfc, pd.DataFrame(tf_cols, index=dfc.index)], axis=1)
 
-        return dfc.dropna()
+        out = dfc.dropna()
+        # Keep exact row alignment for orig_target / trans_data if lag_transform dropped leading rows
+        valid_pos = dfc.index.get_indexer(out.index)
+        self._valid_orig_target = self.orig_target[valid_pos]
+        if self.box_cox and self.trans_data is not None:
+            self._valid_trans_data = np.asarray(self.trans_data, dtype=np.float64)[valid_pos]
+        return out
 
     # ─────────────────────────────────────────────────────────────────────────
     # FIT
@@ -477,14 +475,16 @@ class arima:
             X_diff = None
 
         # 2. Parameter Vector Assembly & Concentrated Separable GLS Setup (Rust-accelerated)
+        eff_P = self.P if self.s > 1 else 0
+        eff_Q = self.Q if self.s > 1 else 0
         self.param_names_ = []
         for i in range(1, self.p + 1):
             self.param_names_.append(f"ar.L{i}")
         for j in range(1, self.q + 1):
             self.param_names_.append(f"ma.L{j}")
-        for i in range(1, self.P + 1):
+        for i in range(1, eff_P + 1):
             self.param_names_.append(f"ar.S.L{i*self.s}")
-        for j in range(1, self.Q + 1):
+        for j in range(1, eff_Q + 1):
             self.param_names_.append(f"ma.S.L{j*self.s}")
         if self.include_constant:
             self.param_names_.append("const")
@@ -497,13 +497,18 @@ class arima:
 
         res = _core.sarimax_fit(
             w_c, x_diff_c,
-            int(self.p), int(self.q), int(self.P), int(self.Q), int(self.s),
+            int(self.p), int(self.q), int(eff_P), int(eff_Q), int(self.s),
             bool(self.include_constant), int(self.maxiter), float(self.tol)
         )
         self._apply_rust_fit_result(res, n_exog, t0)
         return self
 
     def _apply_rust_fit_result(self, res: dict, n_exog: int, t0: float) -> None:
+        if not res.get("ok", True):
+            raise RuntimeError(
+                f"SARIMAX optimization failed for order=({self.p},{self.d},{self.q}) "
+                f"seasonal_order=({self.P},{self.D},{self.Q},{self.s}). Check sample length or differencing orders."
+            )
         self.params_ = res["params"]
         self.residuals_ = res["residuals"]
         self.intercept_ = float(res["intercept"])
@@ -518,18 +523,25 @@ class arima:
         self.cov_params_ = res["cov_params"]
 
         fit_len = len(self.residuals_)
+        orig_valid = getattr(self, "_valid_orig_target", self.orig_target)
         if not self.box_cox:
-            fitted_valid = self.orig_target[-fit_len:] - self.residuals_
+            fitted_valid = orig_valid[-fit_len:] - self.residuals_
             self.in_samp_resids = self.residuals_.copy()
         else:
-            bc_fitted = self.trans_data[-fit_len:] - self.residuals_
+            lmda = getattr(self, "fitted_lamda", self.lamda)
+            trans_valid = getattr(self, "_valid_trans_data", self.trans_data)
+            bc_fitted = np.asarray(trans_valid[-fit_len:], dtype=np.float64) - self.residuals_
+            if lmda is not None and lmda > 0:
+                bc_fitted = np.maximum(bc_fitted, -1.0 / lmda + 1e-6)
+            elif lmda is not None and lmda < 0:
+                bc_fitted = np.minimum(bc_fitted, -1.0 / lmda - 1e-6)
             fitted_valid = back_box_cox_transform(
-                y_pred=bc_fitted, lmda=self.lamda, shift=self.is_zero
+                y_pred=bc_fitted, lmda=lmda, shift=self.is_zero, box_cox_biasadj=self.biasadj
             )
-            self.in_samp_resids = self.orig_target[-fit_len:] - fitted_valid
+            self.in_samp_resids = orig_valid[-fit_len:] - fitted_valid
 
         if fit_len < len(self.orig_target):
-            self.fitted_values = np.concatenate([np.repeat(np.nan, len(self.orig_target) - fit_len), fitted_valid])
+            self.fitted_values = np.concatenate([np.full(len(self.orig_target) - fit_len, np.nan), fitted_valid])
         else:
             self.fitted_values = fitted_valid
 
@@ -582,7 +594,9 @@ class arima:
         if self.llf_ is None or self.params_ is None:
             return np.nan
         k = len(self.params_) + 1
-        n = max(len(self._w_diff) if self._w_diff is not None else 2, 2)
+        n = len(self._w_diff) if self._w_diff is not None else 0
+        if n <= 2:
+            return float(np.inf)
         return float(-2.0 * self.llf_ + 2.0 * k * np.log(np.log(n)))
 
     def copy(self):
@@ -618,55 +632,74 @@ class arima:
         # ── Prepare exog ──────────────────────────────────────────────────────
         exog_prepared = None
         if exog is not None:
+            exog_in = exog.drop(columns=[self.target_col]) if isinstance(exog, pd.DataFrame) and self.target_col in exog.columns else exog
             if self.cat_variables is not None:
-                exog_prepared = self.data_prep(exog)
+                exog_prepared = self.data_prep(exog_in)
             else:
-                exog_prepared = exog.copy()
+                exog_prepared = exog_in.copy()
 
         # ── Multi-Step Forecasting Mathematics ────────────────────────────────
-        # From phi*(B) u_t = c + theta*(B) eps_t, where:
-        #   phi*(B) = 1 - sum_{i=1}^{p*} phi*_i B^i   and   theta*(B) = 1 + sum_{j=1}^{q*} theta*_j B^j
-        # the h-step-ahead conditional expectation E[u_{T+h} | F_T] satisfies the difference equation:
-        #   u_hat_{T+h} = c + sum_{i=1}^{p*} phi*_i u_hat_{T+h-i} + sum_{j=1}^{q*} theta*_j eps_hat_{T+h-j}
-        # where future innovations have zero expectation (eps_hat_{T+k} = 0 for k >= 1).
         if self.lag_transform is not None:
             # Case A: Dynamic Lag-Transform Recursion
-            # Because lag transforms (e.g. rolling_mean of y_t) depend on forecasted levels y_hat_{T+h-1},
-            # we must update the ARMA disturbance, recompute lag features, difference X, and integrate y step-by-step.
             ar_poly, ma_poly, intercept, beta = self._expand_polynomials(self.params_)
             p_star = len(ar_poly) - 1
             q_star = len(ma_poly) - 1
-            # Negate ar_poly[1:] to convert [1, -phi*_1, ...] into positive AR weights [phi*_1, ..., phi*_{p*}]
             ar_coeffs = -ar_poly[1:] if p_star > 0 else np.array([], dtype=np.float64)
             ma_coeffs = ma_poly[1:] if q_star > 0 else np.array([], dtype=np.float64)
 
-            # Seed disturbance history u_t = w_t - X_{diff, t} * beta - c and innovation history eps_t
+            n_tf = len(self.lag_transform)
+            expected_base_exog = self._exog_names[:len(self._exog_names) - n_tf]
+            if len(expected_base_exog) > 0:
+                if exog_prepared is None:
+                    raise ValueError(f"Model was fitted with exogenous variables ({expected_base_exog}), so `exog` must be provided.")
+                if isinstance(exog_prepared, pd.DataFrame):
+                    missing = [c for c in expected_base_exog if c not in exog_prepared.columns]
+                    if missing:
+                        raise ValueError(f"Missing exogenous columns in forecast exog: {missing}")
+                    exog_arr = exog_prepared[expected_base_exog].astype(float).to_numpy()
+                else:
+                    exog_arr = np.asarray(exog_prepared, dtype=np.float64)
+                    if exog_arr.ndim == 1:
+                        exog_arr = exog_arr.reshape(-1, 1)
+                if len(exog_arr) < H:
+                    raise ValueError(f"Exogenous data has length {len(exog_arr)}, but horizon H is {H}.")
+            else:
+                exog_arr = None
+
             dist_history = list(self._w_diff - (self._X_diff @ beta if self._X_diff is not None else 0.0) - intercept)
             eps_history = list(self.residuals_)
-            t_init = len(self.y)
+            y_hist = getattr(self, "_y_hist", None)
+            if y_hist is None:
+                y_hist = np.asarray(self.y, dtype=np.float64)
+            t_init = len(y_hist)
             y_buf = np.empty(t_init + H, dtype=np.float64)
-            y_buf[:t_init] = self.y
-            predictions = []
+            y_buf[:t_init] = y_hist
+            predictions = np.empty(H, dtype=np.float64)
 
-            # State buffers for step-by-step differencing of X and inverse integration of y
-            X_hist = list(self._raw_X) if self._raw_X is not None else []
-            reg_recon = list(self._w_reg)
-            y_recon = list(self._raw_y)
-            exog_arr = np.asarray(exog_prepared, dtype=np.float64) if exog_prepared is not None else None
+            diff_tail = self.d + (self.D * self.s if self.s > 1 else 0)
+            n_x_cols = len(self._exog_names)
+            if self._raw_X is not None and n_x_cols > 0:
+                x_tail = self._raw_X[-max(diff_tail, 1):] if diff_tail > 0 else self._raw_X[-1:]
+                x_buf = np.empty((len(x_tail) + H, n_x_cols), dtype=np.float64)
+                x_buf[:len(x_tail)] = x_tail
+                x_base_len = len(x_tail)
+            else:
+                x_buf = None
+                x_base_len = 0
+            w_preds = np.empty(H, dtype=np.float64)
 
             for h in range(H):
-                # 1. Forecast next ARMA disturbance u_hat_{T+h} (strictly zero-mean)
                 u_hat = 0.0
                 for i in range(p_star):
-                    u_hat += ar_coeffs[i] * dist_history[-(i + 1)]
+                    if (i + 1) <= len(dist_history):
+                        u_hat += ar_coeffs[i] * dist_history[-(i + 1)]
                 for j in range(q_star):
                     if (j + 1) <= len(eps_history):
                         u_hat += ma_coeffs[j] * eps_history[-(j + 1)]
                 pred_d = u_hat + intercept
                 dist_history.append(u_hat)
-                eps_history.append(0.0)  # E[eps_{T+h} | F_T] = 0 for all future horizons
+                eps_history.append(0.0)
 
-                # 2. Evaluate dynamic lag transforms on the updated level trajectory and append to X_hist
                 curr_len = t_init + h
                 hist_view = y_buf[:curr_len]
                 transform_lag = [
@@ -674,60 +707,41 @@ class arima:
                     else float(np.asarray(func(hist_view, is_forecast=True))[-1])
                     for func in self.lag_transform
                 ]
-                x_var = exog_arr[h].tolist() if exog_arr is not None else []
-                inp = np.array(x_var + transform_lag, dtype=np.float64)
-                X_hist.append(inp)
+                if exog_arr is not None:
+                    inp = np.concatenate([exog_arr[h], np.asarray(transform_lag, dtype=np.float64)])
+                else:
+                    inp = np.asarray(transform_lag, dtype=np.float64)
 
-                # 3. Combine disturbance forecast with exogenous effect and invert differencing for step h
-                if self.d == 0 and self.D == 0:
+                if x_buf is not None:
+                    x_buf[x_base_len + h] = inp
+
+                if self.d == 0 and (self.D == 0 or self.s <= 1):
                     reg_effect = float(inp @ beta) if beta is not None else 0.0
                     pred_y = pred_d + reg_effect
                 else:
-                    if beta is not None:
-                        # Apply regular differencing (1 - B) to current feature vector X_{T+h}
-                        x_curr = inp.copy()
-                        x_reg_curr = x_curr - X_hist[-2] if self.d > 0 else x_curr
-
-                        # Apply seasonal differencing (1 - B^s) to get X_{diff, T+h}
-                        if self.D > 0 and self.s > 1:
-                            x_prev_s = X_hist[-(1 + self.s)]
-                            x_prev_s_lag1 = X_hist[-(2 + self.s)] if self.d > 0 else 0.0
-                            x_reg_prev_s = x_prev_s - x_prev_s_lag1 if self.d > 0 else x_prev_s
-                            x_diff_curr = x_reg_curr - x_reg_prev_s
-                        else:
-                            x_diff_curr = x_reg_curr
-                        # Total differenced forecast: w_hat_{T+h} = u_hat_{T+h} + X_{diff, T+h} * beta
-                        w_curr = pred_d + float(x_diff_curr @ beta)
+                    if beta is not None and x_buf is not None:
+                        win = x_buf[(x_base_len + h - diff_tail):(x_base_len + h + 1)]
+                        _, x_diff_step = self._difference_array(win, is_2d=True)
+                        w_curr = pred_d + float(x_diff_step[-1] @ beta)
                     else:
                         w_curr = pred_d
+                    w_preds[h] = w_curr
+                    pred_y = float(self._integrate_differencing(w_preds[:h + 1], h + 1)[-1])
 
-                    # Invert seasonal differencing: y^(d)_{T+h} = w_hat_{T+h} + y^(d)_{T+h-s}
-                    if self.D > 0 and self.s > 1:
-                        val_reg = w_curr + reg_recon[-self.s]
-                    else:
-                        val_reg = w_curr
-                    reg_recon.append(val_reg)
-
-                    # Invert regular differencing: y_hat_{T+h} = y^(d)_{T+h} + y_hat_{T+h-1}
-                    if self.d > 0:
-                        val_y = val_reg + y_recon[-1]
-                    else:
-                        val_y = val_reg
-                    y_recon.append(val_y)
-                    pred_y = val_y
-
-                predictions.append(pred_y)
+                predictions[h] = pred_y
                 y_buf[curr_len] = pred_y
 
-            forecasts = np.array(predictions, dtype=np.float64)
+            forecasts = predictions
         else:
             # Case B: Standard Multi-Step Forecast (No Dynamic Target Lag Transforms)
-            # All future exogenous inputs X_future are known upfront across the horizon h = 1..H
             n_exog = len(self._exog_names)
             if n_exog > 0:
                 if exog_prepared is None:
                     raise ValueError(f"Model was fitted with {n_exog} exogenous variables ({self._exog_names}), so `exog` must be provided.")
                 if isinstance(exog_prepared, pd.DataFrame):
+                    missing = [c for c in self._exog_names if c not in exog_prepared.columns]
+                    if missing:
+                        raise ValueError(f"Missing exogenous columns in forecast exog: {missing}")
                     X_future = exog_prepared[self._exog_names].astype(float).to_numpy()
                 elif isinstance(exog_prepared, pd.Series):
                     X_future = exog_prepared.astype(float).to_numpy().reshape(-1, 1)
@@ -741,14 +755,12 @@ class arima:
             else:
                 X_future = None
 
-            # 1. Extract expanded AR and MA lag polynomial weights
             ar_poly, ma_poly, intercept, beta = self._expand_polynomials(self.params_)
             p_star = len(ar_poly) - 1
             q_star = len(ma_poly) - 1
             ar_coeffs = -ar_poly[1:] if p_star > 0 else np.array([], dtype=np.float64)
             ma_coeffs = ma_poly[1:] if q_star > 0 else np.array([], dtype=np.float64)
 
-            # 2. Roll forward the H-step ARMA disturbance recursion in Rust
             dist_history = np.ascontiguousarray(
                 self._w_diff - (self._X_diff @ beta if self._X_diff is not None else 0.0) - intercept,
                 dtype=np.float64,
@@ -763,17 +775,19 @@ class arima:
                 int(H),
             )
 
-            # 3. Add differenced exogenous contribution: w_hat_{T+h} = u_hat_{T+h} + X_{diff, T+h} * beta
-            #    Concatenate historical _raw_X with X_future before differencing so boundary lags at T+1..T+s are exact
+            # Slice only the required differencing tail of _raw_X instead of copying full training matrix
             if n_exog > 0 and beta is not None and X_future is not None:
-                X_full = np.vstack([self._raw_X, X_future])
-                _, X_full_diff = self._difference_array(X_full, is_2d=True)
-                X_future_diff = X_full_diff[-H:, :]
+                diff_tail = self.d + (self.D * self.s if self.s > 1 else 0)
+                if diff_tail > 0:
+                    X_tail = np.vstack([self._raw_X[-diff_tail:], X_future])
+                    _, X_tail_diff = self._difference_array(X_tail, is_2d=True)
+                    X_future_diff = X_tail_diff[-H:, :]
+                else:
+                    X_future_diff = X_future
                 w_total = dist_pred + X_future_diff @ beta
             else:
                 w_total = dist_pred
 
-            # 4. Invert seasonal (1 - B^s)^D and regular (1 - B)^d differencing to recover level forecasts y_hat_{T+1:T+H}
             forecasts = self._integrate_differencing(w_total, H)
 
         # Re-add deterministic polynomial/piecewise trend or ETS trend component if removed during data_prep
@@ -784,10 +798,15 @@ class arima:
             elif self.trend == "ets" and hasattr(self, "ets_model_fit"):
                 forecasts = forecasts + np.array(self.ets_model_fit.forecast(H))
 
-        # Invert Box-Cox variance-stabilizing transformation (with optional mean bias adjustment)
+        # Invert Box-Cox variance-stabilizing transformation (with safe domain clamp)
         if self.box_cox:
+            lmda = getattr(self, "fitted_lamda", self.lamda)
+            if lmda is not None and lmda > 0:
+                forecasts = np.maximum(forecasts, -1.0 / lmda + 1e-6)
+            elif lmda is not None and lmda < 0:
+                forecasts = np.minimum(forecasts, -1.0 / lmda - 1e-6)
             forecasts = back_box_cox_transform(
-                y_pred=forecasts, lmda=self.lamda,
+                y_pred=forecasts, lmda=lmda,
                 shift=self.is_zero, box_cox_biasadj=self.biasadj
             )
 
@@ -886,6 +905,8 @@ class arima:
         splits = list(tscv.split(df))
         metrics_dict = {m.__name__: [] for m in metrics}
         if h_split_point is not None:
+            if not isinstance(h_split_point, int) or isinstance(h_split_point, bool) or not (0 < h_split_point < test_size):
+                raise ValueError(f"h_split_point must be an int with 0 < h_split_point < test_size ({test_size}), got {h_split_point}.")
             metrics_dict1 = {m.__name__: [] for m in metrics}
             metrics_dict2 = {m.__name__: [] for m in metrics}
 
@@ -927,10 +948,10 @@ class arima:
             return m_vals, m1_vals, m2_vals, split_df, fold_model
 
         fold_items = [(idx, tr_i, te_i) for idx, (tr_i, te_i) in enumerate(splits)]
+        template = copy.deepcopy(self)
         if _resolve_n_jobs(n_jobs) <= 1 or len(fold_items) <= 1:
-            fold_outputs = [_run_fold(item, self) for item in fold_items]
+            fold_outputs = [_run_fold(item, copy.deepcopy(template)) for item in fold_items]
         else:
-            template = copy.deepcopy(self)
             prefer = "threads" if _prefer_threads_for_model(self) else "processes"
             fold_outputs = _run_parallel(
                 lambda item: _run_fold(item, copy.deepcopy(template)),
@@ -938,6 +959,7 @@ class arima:
                 n_jobs=n_jobs,
                 prefer=prefer,
             )
+        if fold_outputs:
             self.__dict__.update(fold_outputs[-1][4].__dict__)
 
         cv_frames = []
@@ -1003,12 +1025,15 @@ class arima:
 
         for k, v in updates.items():
             if k == "box_cox":
-                if isinstance(v, (float, int)) and not isinstance(v, bool):
+                if isinstance(v, bool):
+                    self.box_cox = v
+                    self.lamda = None
+                elif isinstance(v, (float, int)):
                     self.box_cox = True
                     self.lamda = float(v)
                 else:
-                    self.box_cox = v
-                    self.lamda = None
+                    raise TypeError("box_cox must be a bool or numeric lambda value.")
+                self.fitted_lamda = self.lamda
             elif k == "order":
                 self.order = v or (0, 0, 0)
                 if len(self.order) != 3:
@@ -1025,6 +1050,7 @@ class arima:
                 self.s = v if v is not None else 0
             else:
                 setattr(self, alias.get(k, k), v)
+        return self
 
 
 

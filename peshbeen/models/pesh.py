@@ -2,77 +2,126 @@
 
 # %% ../../nbs/modules/02_models/90_herne_pesh.ipynb #e24c1087
 from __future__ import annotations
-from typing import List, Dict, Optional, Callable, Union
+from typing import List, Dict, Optional, Callable, Union, Any
+import copy
 import numpy as np
 import pandas as pd
+from scipy.optimize import minimize
 from ..model_selection import SplitTimeSeries
 from ..helpers import _run_parallel, _cap_model_inner_threads, _prefer_threads_for_model, _resolve_n_jobs
-# dot not show warnings
-import warnings
-warnings.filterwarnings("ignore")
-import copy
-from scipy.optimize import minimize
+
+
+_SCALED_METRICS = {"MASE", "SMAE", "SRMSE", "RMSSE"}
+_CONSTRAINED_OPT_METHODS = {"SLSQP", "trust-constr", "COBYLA"}
+
+
+def _snapshot_thread_settings(model_obj: Any) -> dict:
+    """Capture original n_jobs/nthread/thread_count settings so parallel capping can be restored."""
+    snap: dict = {}
+    if hasattr(model_obj, "n_jobs"):
+        snap["wrapper_n_jobs"] = model_obj.n_jobs
+    est = getattr(model_obj, "model", None)
+    if est is not None:
+        inner = getattr(est, "estimator", est)
+        for tag, target in (("est", est), ("inner", inner)):
+            if target is not None and hasattr(target, "get_params"):
+                try:
+                    params = target.get_params(deep=False)
+                except Exception:
+                    params = {}
+                saved = {p: params[p] for p in ("n_jobs", "nthread", "thread_count") if p in params}
+                if saved:
+                    snap[tag] = saved
+    return snap
+
+
+def _restore_thread_settings(model_obj: Any, snap: dict) -> None:
+    """Restore saved inner thread settings on a fitted clone."""
+    if "wrapper_n_jobs" in snap and hasattr(model_obj, "n_jobs"):
+        model_obj.n_jobs = snap["wrapper_n_jobs"]
+    est = getattr(model_obj, "model", None)
+    if est is not None:
+        inner = getattr(est, "estimator", est)
+        for tag, target in (("est", est), ("inner", inner)):
+            if tag in snap and target is not None and hasattr(target, "set_params"):
+                try:
+                    target.set_params(**snap[tag])
+                except Exception:
+                    pass
+
+
+def _safe_weighted_combine(for_vals: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Compute ``for_vals @ weights`` safely so zero-weight members with NaN never poison the sum."""
+    nz = weights != 0.0
+    if not np.any(nz):
+        return np.zeros(for_vals.shape[0], dtype=np.float64)
+    return for_vals[:, nz] @ weights[nz]
+
 
 class pesh:
-    
+
     def __init__(
         self,
         models: dict,
         weighting_scheme: Optional[Dict[str, float]] = None,
         n_jobs: int = 1,
-        ) -> None:
-
+    ) -> None:
         """
-        Initialize the pesh model with the specified parameters for hybrid forecasting that combines forecasts from multiple models.
+        Hybrid ensemble forecaster combining point forecasts from multiple models.
 
         Parameters
         ----------
         models : dict
-            A dictionary of model instances to be used for forecasting. The keys should be string names for each model.
-
-        weighting_scheme : dict | None, default None
-            Optional dictionary specifying weights for each model's forecast. Default is None, which means equal weighting.
-
+            Non-empty mapping of string model names to forecaster instances.
+            The reserved key ``"pesh"`` cannot be used as a member model name.
+        weighting_scheme : dict or None, default None
+            Optional dictionary mapping each model name to a non-negative weight summing to 1.
+            Defaults to equal weighting when ``None``.
         n_jobs : int, default 1
-            Number of parallel workers used when fitting and forecasting individual
-            member models (``-1`` uses all CPUs).
-
-        Returns
-        -------
-        None
+            Number of parallel workers used when fitting individual member models.
         """
+        if not isinstance(models, dict) or len(models) == 0:
+            raise ValueError("models must be a non-empty dictionary of {name: model_instance}.")
+        if "pesh" in models:
+            raise ValueError("Member model name 'pesh' is reserved for the combined forecast.")
 
         self.models = models
         self.weighting_scheme = weighting_scheme
         self.n_jobs = n_jobs
+
+    def _validate_weights(self, w_dict: Dict[str, float]) -> np.ndarray:
+        model_keys = list(self.models.keys())
+        if set(w_dict.keys()) != set(model_keys):
+            missing = [k for k in model_keys if k not in w_dict]
+            extra = [k for k in w_dict if k not in self.models]
+            raise ValueError(
+                f"weighting_scheme keys must match models exactly. Missing: {missing}, Extra: {extra}."
+            )
+        weights = np.array([float(w_dict[k]) for k in model_keys], dtype=np.float64)
+        if not np.isclose(np.sum(weights), 1.0):
+            raise ValueError("Weights in weighting_scheme must sum to 1.")
+        return weights
+
     # ─────────────────────────────────────────────────────────────────────────
     # FIT
     # ─────────────────────────────────────────────────────────────────────────
 
-    def fit(self,
-            df: Union[pd.DataFrame, dict]
-            ) -> None:
-        
-        """
-        Fit the specified models to the training data.
+    def fit(self, df: Union[pd.DataFrame, dict]) -> "pesh":
+        """Fit every member model to the training data."""
+        if isinstance(df, dict):
+            missing = [name for name in self.models if name not in df]
+            if missing:
+                raise KeyError(f"Training data dict is missing keys for models: {missing}")
+            items = [(name, model, df[name]) for name, model in self.models.items()]
+        else:
+            items = [(name, model, df) for name, model in self.models.items()]
 
-        Parameters
-        ----------
-        df : pd.DataFrame | dict
-            Training DataFrame or dictionary containing the target and any feature columns specified for the models. If a dictionary is provided, it should have the same keys as the models dictionary, with each value being the corresponding DataFrame for that model.
-        """
-
-        
-        items = [
-            (name, model, df[name] if isinstance(df, dict) else df)
-            for name, model in self.models.items()
-            if (not isinstance(df, dict)) or (name in df)
-        ]
         if _resolve_n_jobs(self.n_jobs) <= 1 or len(items) <= 1:
             for _, model, d_in in items:
                 model.fit(d_in)
         else:
-            # Cap inner threads on member clones when fitting ensemble members concurrently
+            saved_snaps = {name: _snapshot_thread_settings(m) for name, m, _ in items}
+
             def _fit_member(item):
                 name, m_obj, d_in = item
                 m_clone = copy.deepcopy(m_obj)
@@ -83,7 +132,9 @@ class pesh:
             prefer = "threads" if _prefer_threads_for_model(self) else "processes"
             fitted_pairs = _run_parallel(_fit_member, items, n_jobs=self.n_jobs, prefer=prefer)
             for name, m_fitted in fitted_pairs:
+                _restore_thread_settings(m_fitted, saved_snaps[name])
                 self.models[name] = m_fitted
+        return self
 
     def copy(self):
         return copy.deepcopy(self)
@@ -92,72 +143,70 @@ class pesh:
     # FORECAST
     # ─────────────────────────────────────────────────────────────────────────
 
-    def forecast(
+    @staticmethod
+    def _call_member_forecast(model: Any, H: int, model_exog: Optional[pd.DataFrame]) -> np.ndarray:
+        """Route exogenous data cleanly, avoiding errors on models that disallow exog (e.g. ml_direct without future_exog)."""
+        use_exog = model_exog is not None and model_exog.shape[1] > 0
+        if use_exog and hasattr(model, "direct_models") and getattr(model, "future_exog", None) is None:
+            use_exog = False
+        pred = model.forecast(H=H, exog=model_exog) if use_exog else model.forecast(H=H)
+        return np.asarray(pred, dtype=np.float64).ravel()
+
+    def _forecast_members(
         self,
         H: int,
-        exog: Optional[Union[pd.DataFrame, dict]] = None
-    ) -> pd.DataFrame:
-        """
-        Recursive multi-step forecast.
-
-        Parameters
-        ----------
-        H : int
-            Forecast horizon.
-        exog : pd.DataFrame | dict | None, default None
-            Optional dataframe or dictionary of dataframes containing exogenous variables for the forecast period. If a dictionary is provided, it should have the same keys as the models dictionary, with each value being the corresponding DataFrame for that model.
-
-        Returns
-        -------
-        pd.DataFrame
-            Forecast values for each model and the combined 'pesh' forecast.
-        """
-
+        exog: Optional[Union[pd.DataFrame, dict]] = None,
+    ) -> Dict[str, np.ndarray]:
+        """Generate individual member forecasts as a dict of 1D float64 arrays."""
         if exog is not None:
             if isinstance(exog, dict):
-                for name in self.models.keys():
+                for name in self.models:
                     if name in exog and exog[name] is not None and exog[name].shape[1] > 0:
                         if exog[name].shape[0] < H:
-                            raise ValueError(f"Exogenous dataframe for model '{name}' must have at least H rows.")
+                            raise ValueError(f"Exogenous dataframe for model '{name}' must have at least H={H} rows.")
             else:
-                if exog.shape[0] < H:
-                    raise ValueError("The exogenous dataframe must have at least H rows.")
-                
-        forecasts = {}
+                if exog.shape[1] > 0 and exog.shape[0] < H:
+                    raise ValueError(f"The exogenous dataframe must have at least H={H} rows.")
+
         items = [
             (name, model, exog.get(name) if isinstance(exog, dict) else exog)
             for name, model in self.models.items()
         ]
+        forecasts: Dict[str, np.ndarray] = {}
+        # Lightweight inference prefers sequential or threads (avoid pickling fitted models across processes)
         if _resolve_n_jobs(self.n_jobs) <= 1 or len(items) <= 1:
             for name, model, model_exog in items:
-                if model_exog is not None and model_exog.shape[1] > 0:
-                    forecasts[name] = model.forecast(H=H, exog=model_exog)
-                else:
-                    forecasts[name] = model.forecast(H=H)
+                forecasts[name] = self._call_member_forecast(model, H, model_exog)
         else:
             def _fc_member(item):
                 name, model, model_exog = item
-                if model_exog is not None and model_exog.shape[1] > 0:
-                    return name, model.forecast(H=H, exog=model_exog)
-                return name, model.forecast(H=H)
+                return name, self._call_member_forecast(model, H, model_exog)
 
-            prefer = "threads" if _prefer_threads_for_model(self) else "processes"
-            for name, pred in _run_parallel(_fc_member, items, n_jobs=self.n_jobs, prefer=prefer):
+            for name, pred in _run_parallel(_fc_member, items, n_jobs=self.n_jobs, prefer="threads"):
                 forecasts[name] = pred
+        return forecasts
 
-        # add mean of forecasts as final forecast add as as hybrid forecast to dictionary
+    def forecast(
+        self,
+        H: int,
+        exog: Optional[Union[pd.DataFrame, dict]] = None,
+    ) -> pd.DataFrame:
+        """Generate multi-step forecasts for all member models and the combined ``'pesh'`` forecast."""
+        forecasts = self._forecast_members(H=H, exog=exog)
+        model_keys = list(self.models.keys())
+        mat = np.column_stack([forecasts[k] for k in model_keys])
+
         if self.weighting_scheme is not None:
-            # check if all models have weights specified, if not raise error
-            if not all(name in self.weighting_scheme for name in self.models.keys()):
-                raise ValueError("All models must have weights specified in the weighting_scheme dictionary.")
-            # check if weights sum to 1, if not raise error
-            if not np.isclose(sum(self.weighting_scheme.values()), 1):
-                raise ValueError("Weights in the weighting_scheme dictionary must sum to 1.")
-            forecasts["pesh"] = np.sum([self.weighting_scheme[name] * forecasts[name] for name in self.models.keys()], axis=0)
+            weights = self._validate_weights(self.weighting_scheme)
         else:
-            forecasts["pesh"] = np.mean(list(forecasts.values()), axis=0)
-        
+            weights = np.full(len(model_keys), 1.0 / len(model_keys), dtype=np.float64)
+
+        forecasts["pesh"] = _safe_weighted_combine(mat, weights)
         return pd.DataFrame(forecasts)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # CROSS-VALIDATION
+    # ─────────────────────────────────────────────────────────────────────────
 
     def cross_validate(
         self,
@@ -172,80 +221,88 @@ class pesh:
         h_split_point: Optional[int] = None,
         n_jobs: int = 1,
     ) -> pd.DataFrame:
-        
         """
-        Perform cross-validation for the pesh model using a rolling forecasting origin approach.
+        Perform expanding-window cross-validation across all ensemble member models.
 
-        Parameters
-        ----------
-        df : pd.DataFrame | dict
-            The input DataFrame or dictionary containing the target and any feature columns.
-        cv_split : int
-            The number of cross-validation splits.
-        test_size : int
-            The size of the test set for each split.
-        metrics : list of callable
-            Metric functions (e.g. ``[MAE, RMSE]``) used to evaluate forecast accuracy across folds. Call ``.cv_summary()`` after cross-validation to retrieve the aggregated scores.
-        step_size : int, default 1
-            The step size for rolling the forecasting origin.
-        metric_to_opt : callable, optional
-            An optional metric function to optimize when weighting_scheme is set to "optimize". If None, it defaults to the first metric in the metrics list.
-        weighting_scheme : dict | str | None, default None                                  
-            None: equal weights across models. dict: user-provided weights (must sum to 1). "optimize": optimize weights to minimize MSE via `scipy.optimize.minimize`.
-        optimizer : str, default "SLSQP"
-            Optimization method to use when weighting_scheme is set to "optimize". Passed to `scipy.optimize.minimize`. Refer to SciPy documentation for available methods.
-        h_split_point : int, optional
-            An optional integer to specify a split point for horizon-based performance evaluation. If provided, metrics will be calculated separately for forecasts with horizon <= h_split_point and > h_split_point, in addition to overall performance.
-        n_jobs : int, default 1
-            Number of parallel workers across independent CV folds (``-1`` uses all CPUs).
-
-        Returns
-        -------
-        pd.DataFrame
-            A DataFrame containing the performance metrics for each model and the combined forecast across all cross-validation splits. Also, optimized weights are stored in `self.optimal_weights_` if `weighting_scheme` is "optimize".
+        Stores the aggregated performance DataFrame in ``self.cv_summary`` (and horizon-split
+        DataFrames in ``self.cv_summary_split`` when ``h_split_point`` is set), and returns the
+        detailed fold-level prediction DataFrame ``cv_df_``.
         """
-
         if not isinstance(metrics, list):
             metrics = [metrics]
+        if len(metrics) == 0:
+            raise ValueError("At least one metric must be provided in the metrics list.")
+        if h_split_point is not None:
+            if not isinstance(h_split_point, int) or isinstance(h_split_point, bool) or not (0 < h_split_point < test_size):
+                raise ValueError(
+                    f"h_split_point must be an int with 0 < h_split_point < test_size ({test_size}), got {h_split_point}."
+                )
+
+        model_keys = list(self.models.keys())
+        first_name = model_keys[0]
+        first_model = self.models[first_name]
+        if not hasattr(first_model, "target_col"):
+            raise ValueError(f"Member model '{first_name}' must define a 'target_col' attribute for pesh.cross_validate().")
+        target_cols = {
+            name: getattr(m, "target_col", first_model.target_col)
+            for name, m in self.models.items()
+        }
+        ref_target = target_cols[first_name]
+
+        if isinstance(df, dict):
+            missing = [name for name in model_keys if name not in df]
+            if missing:
+                raise KeyError(f"df dict is missing keys for models: {missing}")
+            ref_df = df[first_name]
         else:
-            if len(metrics) == 0:
-                raise ValueError("At least one metric must be provided in the metrics list.")
-        self.forecast_res = {name: np.array([]) for name in self.models.keys()}
+            ref_df = df
 
         tscv = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
-        target_col = list(self.models.values())[0].target_col
-        splits = list(tscv.split(df if not isinstance(df, dict) else df[list(self.models.keys())[0]]))
+        splits = list(tscv.split(ref_df))
+        if not splits:
+            raise ValueError("No valid CV splits could be generated for the given df, cv_split, and test_size.")
+
+        self.forecast_res = {name: np.array([], dtype=np.float64) for name in model_keys}
 
         def _run_fold(fold_args, fold_pesh):
             idx, train_index, test_index = fold_args
-            train = df.iloc[train_index] if not isinstance(df, dict) else {name: df[name].iloc[train_index] for name in fold_pesh.models.keys()}
-            test = df.iloc[test_index] if not isinstance(df, dict) else {name: df[name].iloc[test_index] for name in fold_pesh.models.keys()}
-            x_test = test.drop(columns=target_col) if not isinstance(test, dict) else {name: test[name].drop(columns=target_col) for name in fold_pesh.models.keys()}
-            y_test = test[target_col].to_numpy() if not isinstance(test, dict) else {name: test[name][target_col].to_numpy() for name in fold_pesh.models.keys()}
+            if isinstance(df, dict):
+                train = {name: df[name].iloc[train_index] for name in model_keys}
+                test = {name: df[name].iloc[test_index] for name in model_keys}
+                x_test = {name: test[name].drop(columns=[target_cols[name]]) for name in model_keys}
+                train_df = train[first_name]
+                test_df = test[first_name]
+            else:
+                train = df.iloc[train_index]
+                test = df.iloc[test_index]
+                x_test = test.drop(columns=[ref_target])
+                train_df = train
+                test_df = test
+
+            y_train_arr = train_df[ref_target].to_numpy(dtype=np.float64)
+            y_test_arr = test_df[ref_target].to_numpy(dtype=np.float64)
 
             fold_pesh.fit(train)
             exog_test = x_test if isinstance(x_test, dict) else (x_test if x_test.shape[1] > 0 else None)
-            fold_forecasts = fold_pesh.forecast(H=test_size, exog=exog_test)
-
-            test_df = test if not isinstance(test, dict) else test[list(fold_pesh.models.keys())[0]]
-            y_true_arr = y_test if not isinstance(y_test, dict) else y_test[list(fold_pesh.models.keys())[0]]
+            fc_dict = fold_pesh._forecast_members(H=test_size, exog=exog_test)
 
             split_results = {
-                "cutoff": np.repeat(test_df.index[0], len(test_df)),
+                "cutoff": np.repeat(train_df.index[-1], len(test_df)),
                 "index": test_df.index,
                 "split": np.repeat(f"fold_{idx + 1}", len(test_df)),
                 "horizon": np.arange(1, len(test_df) + 1),
-                "y_true": y_true_arr,
+                "y_true": y_test_arr,
             }
-            split_results.update({k: fold_forecasts[k] for k in fold_pesh.models.keys()})
-            return pd.DataFrame(split_results), {name: fold_forecasts[name].to_numpy() for name in fold_pesh.models.keys()}, fold_pesh
+            for k in model_keys:
+                split_results[k] = fc_dict[k][:len(test_df)]
+            return pd.DataFrame(split_results), {k: fc_dict[k][:len(test_df)] for k in model_keys}, y_train_arr, fold_pesh
 
         fold_items = [(idx, tr_i, te_i) for idx, (tr_i, te_i) in enumerate(splits)]
+        saved_snaps = {name: _snapshot_thread_settings(m) for name, m in self.models.items()}
+        template = copy.deepcopy(self)
         if _resolve_n_jobs(n_jobs) <= 1 or len(fold_items) <= 1:
-            fold_outputs = [_run_fold(item, self) for item in fold_items]
+            fold_outputs = [_run_fold(item, copy.deepcopy(template)) for item in fold_items]
         else:
-            # Cap inner threads on member models so fold workers do not oversubscribe CPUs
-            template = copy.deepcopy(self)
             _cap_model_inner_threads(template)
             prefer = "threads" if _prefer_threads_for_model(template) else "processes"
             fold_outputs = _run_parallel(
@@ -254,90 +311,163 @@ class pesh:
                 n_jobs=n_jobs,
                 prefer=prefer,
             )
-            self.models = fold_outputs[-1][2].models
+
+        if fold_outputs:
+            last_models = fold_outputs[-1][3].models
+            for name, m_fitted in last_models.items():
+                _restore_thread_settings(m_fitted, saved_snaps[name])
+            self.models = last_models
 
         cv_frames = []
-        per_model_parts = {name: [] for name in self.models.keys()}
-        for split_df, fc_dict, _ in fold_outputs:
+        per_model_parts = {name: [] for name in model_keys}
+        fold_y_trains = []
+        for split_df, fc_dict, y_tr, _ in fold_outputs:
             cv_frames.append(split_df)
-            for name in self.models.keys():
+            fold_y_trains.append(y_tr)
+            for name in model_keys:
                 per_model_parts[name].append(fc_dict[name])
 
-        for name in self.models.keys():
-            self.forecast_res[name] = np.concatenate(per_model_parts[name]) if per_model_parts[name] else np.array([])
-        cv_df_ = pd.concat(cv_frames, ignore_index=True) if cv_frames else pd.DataFrame()
+        for name in model_keys:
+            self.forecast_res[name] = np.concatenate(per_model_parts[name])
+        cv_df_ = pd.concat(cv_frames, ignore_index=True)
 
-        model_cols = list(self.models.keys())
-        y_values = cv_df_["y_true"].to_numpy()
-        for_vals = cv_df_[model_cols].to_numpy()
+        y_values = cv_df_["y_true"].to_numpy(dtype=np.float64)
+        for_vals = cv_df_[model_keys].to_numpy(dtype=np.float64)
         n_models = for_vals.shape[1]
+        y_train_ref = fold_y_trains[-1]
 
-        if weighting_scheme is None:
-            weights = np.full(n_models, 1.0 / n_models)
-            self.optimal_weights_ = dict(zip(model_cols, weights))
+        def _eval_metric(m_func: Callable, y_t: np.ndarray, y_p: np.ndarray, y_tr: np.ndarray) -> float:
+            m_name = getattr(m_func, "__name__", m_func.__class__.__name__)
+            if m_name in _SCALED_METRICS:
+                return float(m_func(y_t, y_p, y_tr))
+            return float(m_func(y_t, y_p))
 
-        elif isinstance(weighting_scheme, dict):
-            if not all(name in weighting_scheme for name in model_cols):
-                raise ValueError("All models must have weights specified in weighting_scheme.")
-            if not np.isclose(sum(weighting_scheme.values()), 1.0):
-                raise ValueError("Weights in weighting_scheme must sum to 1.")
-            weights = np.array([weighting_scheme[name] for name in model_cols], dtype=float)
-            self.optimal_weights_ = dict(zip(model_cols, weights))
+        # Effective weighting scheme: honor self.weighting_scheme when argument is None
+        eff_scheme = weighting_scheme if weighting_scheme is not None else self.weighting_scheme
 
-        elif weighting_scheme == "optimize":
+        if eff_scheme is None:
+            weights = np.full(n_models, 1.0 / n_models, dtype=np.float64)
+            self.optimal_weights_ = dict(zip(model_keys, weights))
 
-            if metric_to_opt is None:
-                metric_to_opt = metrics[0]
-            def objective(w, forecasts, y_true):
-                return metric_to_opt(y_true, forecasts @ w)
+        elif isinstance(eff_scheme, dict):
+            weights = self._validate_weights(eff_scheme)
+            self.optimal_weights_ = dict(zip(model_keys, weights))
 
-            initial_weights = np.full(n_models, 1.0 / n_models)
-            constraints = [{"type": "eq", "fun": lambda w: np.sum(w) - 1.0}]
+        elif eff_scheme == "optimize":
+            if optimizer not in _CONSTRAINED_OPT_METHODS:
+                raise ValueError(
+                    f"optimizer='{optimizer}' does not enforce sum-to-1 simplex constraints. "
+                    f"Choose one of {sorted(_CONSTRAINED_OPT_METHODS)}."
+                )
+            opt_metric = metric_to_opt if metric_to_opt is not None else metrics[0]
+            opt_name = getattr(opt_metric, "__name__", opt_metric.__class__.__name__)
+            initial_weights = np.full(n_models, 1.0 / n_models, dtype=np.float64)
+            constraints = [{"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0), "jac": lambda w: np.ones(n_models)}]
             bounds = [(0.0, 1.0)] * n_models
 
-            result = minimize(
-                objective,
-                initial_weights,
-                args=(for_vals, y_values),
-                method=optimizer,
-                bounds=bounds,
-                constraints=constraints,
-            )
-            weights = result.x if result.success else initial_weights
-            self.optimal_weights_ = dict(zip(model_cols, weights))
+            # Fast analytical Gram-matrix quadratic objective + exact gradient for MSE/RMSE
+            if opt_name in ("MSE", "RMSE") and not np.isnan(for_vals).any() and not np.isnan(y_values).any():
+                n_obs = float(len(y_values))
+                G = (for_vals.T @ for_vals) / n_obs
+                b = (for_vals.T @ y_values) / n_obs
+                yy = float(np.dot(y_values, y_values)) / n_obs
+
+                def _quad_obj(w):
+                    return max(0.0, float(w @ (G @ w) - 2.0 * np.dot(b, w) + yy))
+
+                def _quad_jac(w):
+                    return 2.0 * (G @ w - b)
+
+                result = minimize(
+                    _quad_obj,
+                    initial_weights,
+                    jac=_quad_jac,
+                    method=optimizer,
+                    bounds=bounds,
+                    constraints=constraints,
+                )
+            else:
+                def _generic_obj(w):
+                    pred_w = _safe_weighted_combine(for_vals, w)
+                    return _eval_metric(opt_metric, y_values, pred_w, y_train_ref)
+
+                result = minimize(
+                    _generic_obj,
+                    initial_weights,
+                    method=optimizer,
+                    bounds=bounds,
+                    constraints=constraints,
+                )
+
+            if result.success and np.all(np.isfinite(result.x)):
+                w_opt = np.clip(result.x, 0.0, 1.0)
+                w_sum = float(np.sum(w_opt))
+                weights = w_opt / w_sum if w_sum > 0 else initial_weights
+            else:
+                weights = initial_weights
+            self.optimal_weights_ = dict(zip(model_keys, weights))
 
         else:
             raise ValueError("weighting_scheme must be None, a dict, or 'optimize'.")
 
-        cv_df_["pesh"] = for_vals @ weights
-        self.forecast_res["pesh"] = cv_df_["pesh"].to_numpy()
+        pesh_preds = _safe_weighted_combine(for_vals, weights)
+        cv_df_["pesh"] = pesh_preds
+        self.forecast_res["pesh"] = pesh_preds
 
-        model_cols.append("pesh")
+        all_cols = model_keys + ["pesh"]
+        metric_names = [getattr(m, "__name__", m.__class__.__name__) for m in metrics]
 
-        perf = {col: [] for col in model_cols}
-        for col in model_cols:
+        # Compute fold-averaged metrics across all members + pesh (consistent with all other models)
+        perf_overall = {col: [] for col in all_cols}
+        for col in all_cols:
             for metric in metrics:
-                perf[col].append(metric(y_values, cv_df_[col].to_numpy()))
-                
-        perf= pd.DataFrame(perf)
-        perf.index = [m.__name__ for m in metrics]
+                fold_vals = [
+                    _eval_metric(
+                        metric,
+                        split_df["y_true"].to_numpy(dtype=np.float64),
+                        (
+                            _safe_weighted_combine(
+                                split_df[model_keys].to_numpy(dtype=np.float64), weights
+                            )
+                            if col == "pesh"
+                            else split_df[col].to_numpy(dtype=np.float64)
+                        ),
+                        y_tr,
+                    )
+                    for split_df, _, y_tr, _ in fold_outputs
+                ]
+                perf_overall[col].append(float(np.mean(fold_vals)))
 
-        ## when h_split_point is provided, calculate metrics for each horizon separately and store in cv_summary. For exam 
-        # if h_split_point = 5, calculate metrics for horizon 1-5, 6-10 separately and store in cv_summary
-        
+        perf_df = pd.DataFrame(perf_overall, index=metric_names)
+        self.cv_summary = perf_df
+
         if h_split_point is not None:
-            perf = {}
-            for metric in metrics:
-                sp0 = metric(cv_df_["y_true"].values, cv_df_["pesh"].values)
-                sp1 = metric(cv_df_[cv_df_["horizon"]<= h_split_point]["y_true"].values, cv_df_[cv_df_["horizon"]<= h_split_point]["pesh"].values)
-                sp2 = metric(cv_df_[cv_df_["horizon"]> h_split_point]["y_true"].values, cv_df_[cv_df_["horizon"]> h_split_point]["pesh"].values)
-                perf[metric.__name__] = [sp0, sp1, sp2]
-            perf = pd.DataFrame(perf).T
-            perf.columns = ["overall_score", f"1-{h_split_point}", f"{h_split_point+1}-{test_size}"]
-        self.cv_summary = perf
+            perf_p1 = {col: [] for col in all_cols}
+            perf_p2 = {col: [] for col in all_cols}
+            for col in all_cols:
+                for metric in metrics:
+                    vals_1, vals_2 = [], []
+                    for split_df, _, y_tr, _ in fold_outputs:
+                        yt = split_df["y_true"].to_numpy(dtype=np.float64)
+                        yp = (
+                            _safe_weighted_combine(
+                                split_df[model_keys].to_numpy(dtype=np.float64), weights
+                            )
+                            if col == "pesh"
+                            else split_df[col].to_numpy(dtype=np.float64)
+                        )
+                        vals_1.append(_eval_metric(metric, yt[:h_split_point], yp[:h_split_point], y_tr))
+                        vals_2.append(_eval_metric(metric, yt[h_split_point:], yp[h_split_point:], y_tr))
+                    perf_p1[col].append(float(np.mean(vals_1)))
+                    perf_p2[col].append(float(np.mean(vals_2)))
+
+            self.cv_summary_split = {
+                f"1-{h_split_point}": pd.DataFrame(perf_p1, index=metric_names),
+                f"{h_split_point + 1}-{test_size}": pd.DataFrame(perf_p2, index=metric_names),
+            }
+
         return cv_df_
-    
-    # a name for the class that is more descriptive of its purpose
+
     def get_name(self):
         return "pesh"
 

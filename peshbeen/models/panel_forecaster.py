@@ -6,28 +6,111 @@ from typing import List, Dict, Optional, Callable, Tuple, Any, Union
 import numpy as np
 import pandas as pd
 import copy
+import warnings
 from sklearn.base import clone
-from ..model_selection import SplitTimeSeries
-from ..statstools import lr_trend_model, forecast_trend
-from peshbeen.transformations import (
-    box_cox_transform, back_box_cox_transform
-)
-from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff, _run_parallel, _cap_model_inner_threads, _prefer_threads_for_model, _resolve_n_jobs
-import peshbeen._core as _core
 from sklearn.compose import ColumnTransformer
 from sklearn.preprocessing import OrdinalEncoder, TargetEncoder
-import warnings
-warnings.filterwarnings("ignore")
+from statsmodels.tsa.holtwinters import ExponentialSmoothing
+from ..model_selection import SplitTimeSeries
+from ..statstools import lr_trend_model, forecast_trend
+from ..transformations import box_cox_transform, back_box_cox_transform
+from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff, _run_parallel, _cap_model_inner_threads, _prefer_threads_for_model, _resolve_n_jobs
+import peshbeen._core as _core
+
+
+_NATIVE_CAT_MODELS = ("LGBMRegressor", "CatBoostRegressor", "XGBRegressor", "HistGradientBoostingRegressor")
+_ETS_CONSTRUCTOR_PARAMS = {
+    "trend", "damped_trend", "seasonal", "seasonal_periods",
+    "initialization_method", "initial_level", "initial_trend",
+    "initial_seasonal", "bounds", "dates", "freq", "missing",
+}
+_ETS_FIT_PARAMS = {
+    "optimized", "smoothing_level", "smoothing_trend", "smoothing_seasonal",
+    "damping_trend", "remove_bias", "start_params", "method",
+    "minimize_kwargs", "use_brute",
+}
+
+
+def _clamp_boxcox(vals: np.ndarray, lmda: Optional[float]) -> np.ndarray:
+    """Clamp Box-Cox transformed values strictly inside the valid inverse domain (1 + lmda * y > 0)."""
+    if lmda is not None and lmda != 0:
+        if lmda > 0:
+            return np.maximum(vals, -1.0 / lmda + 1e-6)
+        return np.minimum(vals, -1.0 / lmda - 1e-6)
+    return vals
+
+
+def _normalize_order_param(param: Any, name: str) -> Any:
+    """Normalize difference / seasonal_diff (int or dict), mapping 0 to None."""
+    if param is None:
+        return None
+    if isinstance(param, bool):
+        raise TypeError(f"{name} must be a non-negative int, dict, or None, not a bool.")
+    if isinstance(param, int):
+        if param < 0:
+            raise ValueError(f"{name} must be >= 0.")
+        return None if param == 0 else param
+    if isinstance(param, dict):
+        cleaned = {}
+        for k, v in param.items():
+            if v is None:
+                cleaned[k] = None
+            elif isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError(f"{name}['{k}'] must be a non-negative int or None.")
+            else:
+                cleaned[k] = None if v == 0 else v
+        return cleaned
+    raise TypeError(f"{name} must be an int, dict, or None.")
+
+
+def _validate_trend_param(trend: Any) -> Any:
+    """Validate global or per-series trend specification ('linear', 'ets', or None)."""
+    if trend is None:
+        return None
+    if isinstance(trend, str):
+        if trend not in ("linear", "ets"):
+            raise ValueError(f"Unknown trend type '{trend}'. Use 'linear', 'ets', or None.")
+        return trend
+    if isinstance(trend, dict):
+        for k, v in trend.items():
+            if v not in (None, "linear", "ets"):
+                raise ValueError(f"Unknown trend type '{v}' for series '{k}'. Use 'linear', 'ets', or None.")
+        return dict(trend)
+    raise TypeError("trend must be a str ('linear' or 'ets'), dict, or None.")
+
+
+def _split_ets_params(ets_params: Dict[str, Any], series_id: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Split flat or per-series ETS parameter dict into ExponentialSmoothing constructor vs fit kwargs."""
+    if not ets_params:
+        return {}, {}
+    raw = ets_params[series_id] if (series_id in ets_params and isinstance(ets_params[series_id], dict)) else ets_params
+    ctor_kw = {k: v for k, v in raw.items() if k in _ETS_CONSTRUCTOR_PARAMS}
+    fit_kw = {k: v for k, v in raw.items() if k in _ETS_FIT_PARAMS}
+    return ctor_kw, fit_kw
+
+
+def _configure_encoder(encoder: Any) -> Any:
+    """Clone a scikit-learn categorical encoder and ensure dense continuous-target configuration."""
+    enc_inst = clone(encoder)
+    if hasattr(enc_inst, "sparse_output") and getattr(enc_inst, "sparse_output", False):
+        enc_inst.set_params(sparse_output=False)
+    if hasattr(enc_inst, "sparse") and getattr(enc_inst, "sparse", False):
+        enc_inst.set_params(sparse=False)
+    if isinstance(enc_inst, TargetEncoder) and getattr(enc_inst, "target_type", "auto") == "auto":
+        enc_inst.set_params(target_type="continuous")
+    return enc_inst
+
 
 class panel_forecaster:
     """
     Global Panel Machine Learning Forecaster.
 
     Provides a unified model-agnostic interface supporting all scikit-learn regressors, LightGBM,
-    XGBoost, and CatBoost for pooled multi-series panel forecasting. Each series generates its own lag and lag-transform features under a shared
-    feature schema stacked vertically across series, and produces multi-step recursive forecasts
-    returned as a dictionary keyed by series ID.
+    XGBoost, and CatBoost for pooled multi-series panel forecasting. Each series generates its own
+    lag and lag-transform features under a shared feature schema stacked vertically across series,
+    and produces multi-step recursive forecasts returned as a dictionary keyed by series ID.
     """
+
     def __init__(
         self,
         model: Any,
@@ -47,7 +130,7 @@ class panel_forecaster:
         target_scaler: Optional[Any] = None,
         cat_variables: Optional[List[str]] = None,
         categorical_encoder: Optional[Any] = None,
-        **kwargs: Any
+        **kwargs: Any,
     ) -> None:
         """
         Initialize the panel_forecaster with the specified model and preprocessing options.
@@ -61,43 +144,38 @@ class panel_forecaster:
         target_col : str
             Name of the target variable column in the input DataFrame.
         lags : int or list of int, optional
-            Lags to include as features across all series in the panel. If an integer N is provided, lags 1 to N (named lag_1, ..., lag_N) are created for each series and stacked vertically. If a list of integers is provided, those specific lags are created. Default is None (no lag features).
+            Lags to include as features across all series in the panel.
         lag_transform : list of callable, optional
-            List of lag-transformation function objects applied to each series independently and stacked vertically (e.g. [expanding_mean(shift=1), rolling_quantile(window_size=7, quantile=0.5, shift=1)]). Default is None (no lag transforms).
+            List of lag-transformation function objects applied to each series independently and stacked vertically.
         id_col_encoder : object or str or None, default None
-            Strategy or scikit-learn transformer to encode unique series identifiers in panel data. Options are:
-            - None: Pass series ID directly as a native categorical feature to models with native categorical support (LGBMRegressor, CatBoostRegressor, XGBRegressor, and HistGradientBoostingRegressor).
-            - scikit-learn transformer: Any transformer instance such as OneHotEncoder(sparse_output=False), OrdinalEncoder(), TargetEncoder(), etc.
+            Strategy or scikit-learn transformer to encode unique series identifiers ('ordinal', None, or transformer).
         difference : int or dict of {str: int}, optional
-            Order of ordinary differencing to apply to each series before modeling. Default is None (no differencing).
+            Order of ordinary differencing to apply to each series before modeling.
         seasonal_diff : int or dict of {str: int}, optional
-            Seasonal period for seasonal differencing (e.g. 7 for weekly, 12 for monthly, 24 for hourly). Default is None (no seasonal differencing).
+            Seasonal period for seasonal differencing.
         trend : str or dict of {str: str}, optional
-            Trend removal strategy. Options are:
-            - 'linear': Global or piecewise linear trend estimation and removal.
-            - 'ets': Holt-Winters Exponential Smoothing trend estimation and removal.
-            Default is None (no trend removal).
+            Trend removal strategy ('linear', 'ets', or None).
         pol_degree : int or dict of {str: int}, default 1
             Degree of polynomial trend to fit when using 'linear' trend strategy.
         ets_params : dict, optional
-            Dictionary of keyword arguments passed to statsmodels ExponentialSmoothing when trend='ets'.
+            Dictionary of keyword arguments (constructor and/or fit params) for ExponentialSmoothing when trend='ets'.
         change_points : list of int or dict of {str: list of int}, optional
-            List of integer time indices where slope change points occur for piecewise linear trend fitting. Default is None.
+            Breakpoint indices for piecewise linear trend fitting.
         box_cox : bool, float, int, or dict, default False
-            Whether to apply Box-Cox transformation for variance stabilization. If True, estimates optimal lambda. If float/int, uses that value as fixed lambda.
+            Box-Cox transformation flag or fixed lambda (global or per-series).
         box_cox_biasadj : bool or dict of {str: bool}, default False
-            Whether to apply bias adjustment when back-transforming Box-Cox forecasts. Default is False.
+            Whether to apply bias adjustment when back-transforming Box-Cox forecasts.
         target_scaler : object or dict of {str: object}, optional
-            Scikit-learn compatible scaler instance (e.g. StandardScaler(), RobustScaler(), MinMaxScaler()) or dictionary of per-series scalers. Scalers are fitted on each series' target data and inverted on forecasts. Default is None.
+            Scikit-learn compatible scaler instance or per-series dict of scalers.
         cat_variables : list of str, optional
-            List of categorical feature column names in exogenous data. When categorical_encoder is None, native categorical support is used (e.g. LGBMRegressor, CatBoostRegressor, XGBRegressor with enable_categorical=True, or HistGradientBoostingRegressor with categorical_features='from_dtype'). Default is None.
+            List of categorical exogenous feature column names.
         categorical_encoder : object, optional
-            Scikit-learn compatible transformer (e.g. OneHotEncoder(drop='first', sparse_output=False), OrdinalEncoder(), TargetEncoder()) to encode `cat_variables`. If None, categorical features must be natively supported by the model. Default is None.
-
-        Returns
-        -------
-        None
+            Scikit-learn compatible encoder for ``cat_variables``. If None, native categorical support is used.
         """
+        if kwargs:
+            raise TypeError(
+                f"panel_forecaster.__init__() got unexpected keyword argument(s): {', '.join(kwargs.keys())}"
+            )
         if isinstance(model, type) or not (hasattr(model, "fit") and hasattr(model, "predict")):
             raise ValueError(
                 "model must be an instantiated regression model object with fit() and predict() methods "
@@ -119,251 +197,177 @@ class panel_forecaster:
                 )
         self.id_col_encoder = id_col_encoder
 
-        # If id_col_encoder is None, model must have native categorical feature support
-        if self.id_col_encoder is None:
-            if self.model_name not in ["LGBMRegressor", "CatBoostRegressor", "XGBRegressor", "HistGradientBoostingRegressor"]:
-                raise ValueError(
-                    "id_col_encoder=None (native categorical) is only supported for LGBMRegressor, CatBoostRegressor, XGBRegressor, and HistGradientBoostingRegressor. "
-                    "For other models (e.g. Ridge, Lasso, LinearRegression), please pass an encoder object such as OneHotEncoder(), OrdinalEncoder(), or TargetEncoder()."
-                )
+        if self.id_col_encoder is None and self.model_name not in _NATIVE_CAT_MODELS:
+            raise ValueError(
+                "id_col_encoder=None (native categorical) is only supported for LGBMRegressor, CatBoostRegressor, XGBRegressor, and HistGradientBoostingRegressor. "
+                "For other models (e.g. Ridge, Lasso, LinearRegression), please pass an encoder object such as OneHotEncoder(), OrdinalEncoder(), or TargetEncoder()."
+            )
 
         self.lags = lags
-        self._normalize_lags()
+        self.normalized_lags = self._normalize_lags()
         self.lag_transform = lag_transform
-        self.difference = difference
-        self.seasonal_diff = seasonal_diff
-        self.trend = trend
+        self.difference = _normalize_order_param(difference, "difference")
+        self.seasonal_diff = _normalize_order_param(seasonal_diff, "seasonal_diff")
+        self.trend = _validate_trend_param(trend)
         self.pol_degree = pol_degree
-        self.ets_params = ets_params or {}
+        if ets_params is not None and not isinstance(ets_params, dict):
+            raise TypeError("ets_params must be a dictionary or None.")
+        self.ets_params = dict(ets_params) if ets_params is not None else {}
         self.change_points = change_points
         self.box_cox = box_cox
         self.box_cox_biasadj = box_cox_biasadj
         self.target_scaler = target_scaler
-        self.cat_variables = cat_variables
+        self.cat_variables = list(cat_variables) if cat_variables is not None else None
         self.cat_encoder = categorical_encoder
-        self.cat_dtypes = {} # CategoricalDtype for each exogenous categorical variable if cat_encoder is None
-        self.cat_type = None # CategoricalDtype for id_col if id_col_encoder is None
+        self.cat_dtypes: Dict[str, pd.CategoricalDtype] = {}
+        self.cat_type: Optional[pd.CategoricalDtype] = None
         self.id_preprocess = None
         self.preprocess = None
-        self.encoded_id_cols = []
+        self.encoded_id_cols: List[str] = []
+        self._expected_exog_cols: List[str] = []
 
-        # Validate that model can handle exogenous categoricals natively if no encoder is provided
         if self.cat_variables is not None and self.cat_encoder is None:
-            if self.model_name not in ["LGBMRegressor", "CatBoostRegressor", "XGBRegressor", "HistGradientBoostingRegressor"]:
+            if self.model_name not in _NATIVE_CAT_MODELS:
                 raise ValueError(
                     "Model must be LGBMRegressor, CatBoostRegressor, XGBRegressor, or HistGradientBoostingRegressor to handle categorical variables without an encoder."
                 )
 
     def copy(self) -> "panel_forecaster":
-        """
-        Create a deep copy of the forecaster instance.
-
-        Returns
-        -------
-        panel_forecaster
-            Deep copy of the current forecaster instance.
-        """
+        """Create a deep copy of the forecaster instance."""
         return copy.deepcopy(self)
 
-    def _get_per_series_param(self, param: Any, series_id: str, default: Any = None) -> Any:
-        """
-        Retrieve a parameter value for a specific series ID if a dict is provided, or return the global parameter.
-
-        Parameters
-        ----------
-        param : Any
-            Global parameter value or dictionary mapping series IDs to series-specific values.
-        series_id : str
-            Unique identifier of the series.
-        default : Any, default None
-            Fallback value if parameter is None or series_id is not present in the dictionary.
-
-        Returns
-        -------
-        Any
-            Resolved parameter value for the given series.
-        """
+    def _get_per_series_param(self, param: Any, series_id: Any, default: Any = None) -> Any:
+        """Retrieve a parameter value for a specific series ID if a dict is provided, or return the global parameter."""
         if isinstance(param, dict):
             return param.get(series_id, default)
         return param if param is not None else default
 
     def _normalize_lags(self) -> List[int]:
-        """
-        Normalize the lags specification into a list of positive integers shared across all series.
-
-        Returns
-        -------
-        List[int]
-            Normalized list of lag integers.
-        """
+        """Validate and normalize ``self.lags`` into a deduplicated list of positive integers."""
         if self.lags is None:
             return []
-        elif isinstance(self.lags, int):
+        if isinstance(self.lags, bool):
+            raise TypeError("lags must be an int, a list of ints, or None, not a bool.")
+        if isinstance(self.lags, int):
+            if self.lags < 1:
+                raise ValueError("lags must be a positive integer >= 1.")
             return list(range(1, self.lags + 1))
-        elif isinstance(self.lags, list):
-            if not all(isinstance(l, int) for l in self.lags):
+        if isinstance(self.lags, list):
+            if not all(isinstance(l, int) and not isinstance(l, bool) for l in self.lags):
                 raise TypeError("lags list must contain only integers.")
-            return self.lags
-        else:
-            raise TypeError("lags must be an int, a list of ints, or None.")
+            if any(l < 1 for l in self.lags):
+                raise ValueError("All elements in lags list must be >= 1.")
+            return list(dict.fromkeys(self.lags))
+        raise TypeError("lags must be an int, a list of ints, or None.")
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # ENCODE CATEGORICAL FEATURES
+    # ─────────────────────────────────────────────────────────────────────────
 
     def create_encoded_features(self, df: pd.DataFrame, is_id_col: bool = False) -> pd.DataFrame:
         """
-        Encode categorical features (either id_col or exogenous cat_variables)
-        using the configured encoder (OneHotEncoder, OrdinalEncoder, TargetEncoder, or native categoricals).
-
-        Parameters
-        ----------
-        df : pd.DataFrame
-            Input panel DataFrame to encode.
-        is_id_col : bool, default False
-            If True, encodes the series identifier column (`self.id_col`). If False, encodes exogenous `self.cat_variables`.
-
-        Returns
-        -------
-        pd.DataFrame
-            DataFrame with encoded categorical columns.
+        Encode categorical features (either ``id_col`` or exogenous ``cat_variables``)
+        using the configured encoder or native categorical dtypes.
         """
         dfc = df.copy()
+        is_fit = self.target_col in dfc.columns
 
         if is_id_col:
-            # -------------------------------------------------------------
-            # ID Column Encoding / Native Categorical Registration
-            # -------------------------------------------------------------
+            if self.id_col not in dfc.columns:
+                return dfc
+
             if self.cat_type is None:
                 cats = sorted(dfc[self.id_col].dropna().unique().tolist())
                 self.cat_type = pd.CategoricalDtype(categories=cats)
-            dfc[self.id_col] = pd.Categorical(dfc[self.id_col], dtype=self.cat_type)
 
-            if self.id_col in dfc.columns:
-                if self.id_col_encoder is None:
-                    self.encoded_id_cols = []
-                    return dfc
-                else:
-                    if self.target_col in dfc.columns:
-                        enc_inst = clone(self.id_col_encoder)
+            if self.id_col_encoder is None:
+                # Native categorical mode: enforce fixed training category ordering
+                dfc[self.id_col] = pd.Categorical(dfc[self.id_col], dtype=self.cat_type)
+                self.encoded_id_cols = []
+                return dfc
 
-                        # Ensure dense output for encoders that default to sparse matrices
-                        if hasattr(enc_inst, "sparse_output") and getattr(enc_inst, "sparse_output", False):
-                            enc_inst.set_params(sparse_output=False)
-                        if hasattr(enc_inst, "sparse") and getattr(enc_inst, "sparse", False):
-                            enc_inst.set_params(sparse=False)
-                        # For TargetEncoder, regression target is continuous
-                        if isinstance(enc_inst, TargetEncoder) and getattr(enc_inst, "target_type", "auto") == "auto":
-                            enc_inst.set_params(target_type="continuous")
-                        self.id_preprocess = ColumnTransformer(
-                            transformers=[("id", enc_inst, [self.id_col])],
-                            remainder="drop",
-                            verbose_feature_names_out=False
-                        ).set_output(transform="pandas")
+            # Explicit encoder mode: pass raw values so handle_unknown works on unseen IDs
+            if is_fit:
+                enc_inst = _configure_encoder(self.id_col_encoder)
+                self.id_preprocess = ColumnTransformer(
+                    transformers=[("id", enc_inst, [self.id_col])],
+                    remainder="drop",
+                    verbose_feature_names_out=False,
+                ).set_output(transform="pandas")
 
-                        target_series = dfc[self.target_col]
-                        X_encoded = self.id_preprocess.fit_transform(dfc[[self.id_col]], y=target_series)
+                X_encoded = self.id_preprocess.fit_transform(dfc[[self.id_col]], y=dfc[self.target_col])
+                if self.id_col in X_encoded.columns:
+                    X_encoded = X_encoded.rename(columns={self.id_col: f"{self.id_col}_encoded"})
+                self.encoded_id_cols = list(X_encoded.columns)
+                cols_lead = [c for c in [self.id_col, self.target_col] if c in dfc.columns]
+                other_cols = [c for c in dfc.columns if c not in cols_lead]
+                return pd.concat([dfc[cols_lead], X_encoded, dfc[other_cols]], axis=1)
 
-                        # Avoid column name collision with original self.id_col series
-                        if self.id_col in X_encoded.columns:
-                            X_encoded = X_encoded.rename(columns={self.id_col: f"{self.id_col}_encoded"})
-                        self.encoded_id_cols = list(X_encoded.columns)
-                        cols_lead = [c for c in [self.id_col, self.target_col] if c in dfc.columns]
-                        other_cols = [c for c in dfc.columns if c not in cols_lead]
-                        return pd.concat([dfc[cols_lead], X_encoded, dfc[other_cols]], axis=1)
-                    else:
-                        if hasattr(self, "id_preprocess") and self.id_preprocess is not None:
-                            X_encoded = self.id_preprocess.transform(dfc[[self.id_col]])
-                            if self.id_col in X_encoded.columns:
-                                X_encoded = X_encoded.rename(columns={self.id_col: f"{self.id_col}_encoded"})
-                            cols_lead = [c for c in [self.id_col] if c in dfc.columns]
-                            other_cols = [c for c in dfc.columns if c not in cols_lead]
-                            return pd.concat([dfc[cols_lead], X_encoded, dfc[other_cols]], axis=1)
-                        return dfc
-
+            if self.id_preprocess is not None:
+                X_encoded = self.id_preprocess.transform(dfc[[self.id_col]])
+                if self.id_col in X_encoded.columns:
+                    X_encoded = X_encoded.rename(columns={self.id_col: f"{self.id_col}_encoded"})
+                cols_lead = [self.id_col]
+                other_cols = [c for c in dfc.columns if c != self.id_col]
+                return pd.concat([dfc[cols_lead], X_encoded, dfc[other_cols]], axis=1)
             return dfc
 
-        else:
-            # -------------------------------------------------------------
-            # Exogenous Categorical Features Encoding
-            # -------------------------------------------------------------
-            if self.cat_variables is not None:
-                # First register category definitions for native categorical support
-                for col in self.cat_variables:
-                    if col in dfc.columns:
-                        if col not in self.cat_dtypes:
-                            cats = sorted(dfc[col].dropna().unique().tolist())
-                            self.cat_dtypes[col] = pd.CategoricalDtype(categories=cats)
-                        dfc[col] = pd.Categorical(dfc[col], dtype=self.cat_dtypes[col])
-
-                # Determine ID columns and ensure no duplicates
-                id_cols = [self.id_col]
-                if self.id_col_encoder is not None:
-                    id_cols.extend([c for c in getattr(self, "encoded_id_cols", []) if c != self.id_col and c in dfc.columns])
-
-                cols_lead = [c for c in id_cols if c in dfc.columns]
-                if self.target_col in dfc.columns and self.target_col not in cols_lead:
-                    idx = cols_lead.index(self.id_col) + 1 if self.id_col in cols_lead else 0
-                    cols_lead.insert(idx, self.target_col)
-                cols_to_keep = list(dict.fromkeys(cols_lead))
-
-                # If an explicit encoder was configured, apply ColumnTransformer
-                if self.cat_encoder is not None:
-                    if self.target_col in dfc.columns:
-                        num_cols = [
-                            c for c in dfc.columns
-                            if c not in self.cat_variables + cols_to_keep
-                        ]
-                        enc_inst = clone(self.cat_encoder)
-
-                        # Ensure dense output for encoders that default to sparse matrices
-                        if hasattr(enc_inst, "sparse_output") and getattr(enc_inst, "sparse_output", False):
-                            enc_inst.set_params(sparse_output=False)
-                        if hasattr(enc_inst, "sparse") and getattr(enc_inst, "sparse", False):
-                            enc_inst.set_params(sparse=False)
-                        # For TargetEncoder, regression target is continuous
-                        if isinstance(enc_inst, TargetEncoder) and getattr(enc_inst, "target_type", "auto") == "auto":
-                            enc_inst.set_params(target_type="continuous")
-
-                        self.preprocess = ColumnTransformer(
-                            transformers=[("cat", enc_inst, self.cat_variables), ("num", "passthrough", num_cols)],
-                            remainder="drop",
-                            verbose_feature_names_out=False
-                        ).set_output(transform="pandas")
-
-                        target_series = dfc[self.target_col]
-                        X_encoded = self.preprocess.fit_transform(dfc.drop(columns=cols_to_keep), y=target_series)
-                        return pd.concat([dfc[cols_to_keep], X_encoded], axis=1)
-                    else:
-                        X_drop = dfc.drop(columns=cols_to_keep) if cols_to_keep else dfc
-                        X_encoded = self.preprocess.transform(X_drop)
-                        if cols_to_keep:
-                            return pd.concat([dfc[cols_to_keep], X_encoded], axis=1)
-                        return X_encoded
-                else:
-                    # Native categoricals: order columns cleanly
-                    cat_cols = [c for c in self.cat_variables if c in dfc.columns]
-                    num_cols = [c for c in dfc.columns if c not in cols_to_keep + cat_cols]
-                    ordered_cols = cols_to_keep + cat_cols + num_cols
-                    return dfc[ordered_cols]
-
+        # Exogenous categorical features
+        if self.cat_variables is None:
             return dfc
+
+        id_cols = [self.id_col]
+        if self.id_col_encoder is not None:
+            id_cols.extend([c for c in self.encoded_id_cols if c != self.id_col and c in dfc.columns])
+
+        cols_lead = [c for c in id_cols if c in dfc.columns]
+        if is_fit and self.target_col not in cols_lead:
+            idx = cols_lead.index(self.id_col) + 1 if self.id_col in cols_lead else 0
+            cols_lead.insert(idx, self.target_col)
+        cols_to_keep = list(dict.fromkeys(cols_lead))
+
+        if self.cat_encoder is not None:
+            # Explicit encoder mode: pass raw columns so handle_unknown works on unseen categories
+            if is_fit:
+                num_cols = [c for c in dfc.columns if c not in self.cat_variables + cols_to_keep]
+                enc_inst = _configure_encoder(self.cat_encoder)
+                self.preprocess = ColumnTransformer(
+                    transformers=[("cat", enc_inst, self.cat_variables), ("num", "passthrough", num_cols)],
+                    remainder="drop",
+                    verbose_feature_names_out=False,
+                ).set_output(transform="pandas")
+
+                X_encoded = self.preprocess.fit_transform(dfc.drop(columns=cols_to_keep), y=dfc[self.target_col])
+                return pd.concat([dfc[cols_to_keep], X_encoded], axis=1)
+
+            X_drop = dfc.drop(columns=cols_to_keep) if cols_to_keep else dfc
+            X_encoded = self.preprocess.transform(X_drop)
+            return pd.concat([dfc[cols_to_keep], X_encoded], axis=1) if cols_to_keep else X_encoded
+
+        # Native categorical mode: register training categories and preserve dtype
+        for col in self.cat_variables:
+            if col in dfc.columns:
+                if is_fit or col not in self.cat_dtypes:
+                    cats = sorted(dfc[col].dropna().unique().tolist())
+                    self.cat_dtypes[col] = pd.CategoricalDtype(categories=cats)
+                dfc[col] = pd.Categorical(dfc[col], dtype=self.cat_dtypes[col])
+
+        cat_cols = [c for c in self.cat_variables if c in dfc.columns]
+        num_cols = [c for c in dfc.columns if c not in cols_to_keep + cat_cols]
+        return dfc[cols_to_keep + cat_cols + num_cols]
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # DATA PREPARATION
+    # ─────────────────────────────────────────────────────────────────────────
 
     def data_prep(self, df: pd.DataFrame) -> Union[pd.DataFrame, Tuple[pd.DataFrame, pd.Series, pd.DataFrame]]:
         """
         High-performance transformation of long-format panel data into model feature matrix X and target y.
-        Encodes exogenous variables, computes per-series target transformations, constructs shared lag
-        and lag-transform features stacked vertically across series, handles series ID encoding, and filters NaNs.
-
-        Parameters
-        ----------
-        df : pd.DataFrame
-            Long-format panel DataFrame containing time index, id_col, target_col (during fit), and optional exogenous features.
-
-        Returns
-        -------
-        Tuple[pd.DataFrame, pd.Series, pd.DataFrame] or pd.DataFrame
-            When `target_col` is present, returns `(X, y, feat_df_stacked)`. When `target_col` is absent (forecasting exogenous preparation), returns the encoded exogenous DataFrame.
+        Applies per-series Box-Cox, trend removal, differencing, and scaling strictly on valid
+        observations, then constructs shared lag and lag-transform features in parallel via Rust.
         """
         dfc = df.copy()
 
-        # Reset fit-time encoding state on training calls so re-fitting never leaks stale categories
         if self.target_col in dfc.columns:
             self.cat_type = None
             self.cat_dtypes = {}
@@ -371,104 +375,119 @@ class panel_forecaster:
             self.preprocess = None
             self.encoded_id_cols = []
 
-        # Step 1: Preprocess Series ID if present (encode via id_col_encoder or register native Categorical)
         if self.id_col in dfc.columns:
             dfc = self.create_encoded_features(dfc, is_id_col=True)
 
-        # Step 2: Preprocess Exogenous Categoricals if specified
         if self.cat_variables is not None:
             dfc = self.create_encoded_features(dfc, is_id_col=False)
 
-        # If target_col not in dfc, we are preparing exogenous data for forecasting
         if self.target_col not in dfc.columns:
             return dfc
 
-        series_ids = sorted(dfc[self.id_col].unique().tolist())
+        series_ids = sorted(dfc[self.id_col].dropna().unique().tolist())
         self.series_ids = series_ids
         if self.cat_type is None:
             self.cat_type = pd.CategoricalDtype(categories=series_ids)
 
         # 1. Pivot long-format DataFrame to wide target matrix (timestamps x series)
-        wide_orig = dfc.pivot(columns=self.id_col, values=self.target_col)
-        self.wide_orig = wide_orig.copy() # original wide target matrix (timestamps x series)
-        wide_trans = wide_orig.copy() # will be transformed in-place for Box-Cox, Trend, Differencing, and Target Scaling
+        wide_orig = dfc.pivot(columns=self.id_col, values=self.target_col).reindex(columns=series_ids)
+        self.wide_orig = wide_orig.copy()
+        wide_trans = pd.DataFrame(np.nan, index=wide_orig.index, columns=series_ids, dtype=np.float64)
 
         self.transform_meta = {s: {} for s in series_ids}
         normalized_lags = self._normalize_lags()
         self.normalized_lags = normalized_lags
 
-        # 2. Forward Transformations applied per-series (Box-Cox, Trend, Differencing, Target Scaler)
+        # 2. Per-series forward transformations applied strictly on valid non-NaN observations
         for s in series_ids:
             meta = self.transform_meta[s]
-            meta['orig_series'] = wide_orig[s].copy()
-            meta['has_neg'] = bool(np.any(wide_orig[s].dropna() < 0))
-            s_data = wide_trans[s].copy()
+            orig_full = wide_orig[s]
+            meta["orig_series"] = orig_full.copy()
 
-            # Step A: Box-Cox Transformation
+            valid_mask_orig = ~orig_full.isna()
+            valid_idx = orig_full.index[valid_mask_orig]
+            s_valid = orig_full.loc[valid_idx].astype(np.float64)
+            meta["n_valid_obs"] = len(s_valid)
+            meta["has_neg"] = bool(np.any(s_valid.to_numpy() < 0))
+
+            # Step A: Box-Cox transformation
             bc_param = self._get_per_series_param(self.box_cox, s, False)
-            if bc_param:
-                meta['orig_before_boxcox'] = s_data.copy()
-                lmda = None if isinstance(bc_param, bool) else bc_param
-                is_zero = bool(np.any(s_data.dropna() < 1))
-                trans_s, final_lmda = box_cox_transform(x=s_data, shift=is_zero, box_cox_lmda=lmda)
-                meta['box_cox'] = True
-                meta['is_zero'] = is_zero
-                meta['lmda'] = final_lmda
-                meta['biasadj'] = self._get_per_series_param(self.box_cox_biasadj, s, False)
-                s_data = pd.Series(trans_s, index=s_data.index)
-                meta['after_boxcox'] = s_data.copy()
+            if isinstance(bc_param, bool):
+                use_bc = bc_param
+                lmda_in = None
+            elif isinstance(bc_param, (float, int)):
+                use_bc = True
+                lmda_in = float(bc_param)
+            elif bc_param is None:
+                use_bc = False
+                lmda_in = None
             else:
-                meta['box_cox'] = False
+                raise TypeError(f"box_cox for series '{s}' must be bool, numeric, or None.")
 
-            # Step B: Trend Estimation & Removal (Linear or ETS)
+            if use_bc:
+                meta["orig_before_boxcox"] = s_valid.copy()
+                is_zero = bool(np.any(s_valid.to_numpy() < 1))
+                trans_s, final_lmda = box_cox_transform(x=s_valid, shift=is_zero, box_cox_lmda=lmda_in)
+                meta["box_cox"] = True
+                meta["is_zero"] = is_zero
+                meta["lmda"] = final_lmda
+                meta["biasadj"] = bool(self._get_per_series_param(self.box_cox_biasadj, s, False))
+                s_valid = pd.Series(trans_s, index=valid_idx, dtype=np.float64)
+                meta["after_boxcox"] = s_valid.copy()
+            else:
+                meta["box_cox"] = False
+
+            # Step B: Trend estimation & removal (Linear or ETS)
             tr_param = self._get_per_series_param(self.trend, s, None)
             if tr_param is not None:
-                meta['trend_type'] = tr_param
+                meta["trend_type"] = tr_param
                 pol = self._get_per_series_param(self.pol_degree, s, 1)
                 cps = self._get_per_series_param(self.change_points, s, None)
-                if tr_param == 'linear':
+                if tr_param == "linear":
                     if cps is not None:
-                        trend_vals, lr_mod, _ = lr_trend_model(s_data, degree=pol, breakpoints=cps, type='piecewise')
+                        trend_vals, lr_mod, _ = lr_trend_model(s_valid, degree=pol, breakpoints=cps, type="piecewise")
                     else:
-                        trend_vals, lr_mod, _ = lr_trend_model(s_data, degree=pol)
-                    meta['lr_model'] = lr_mod
-                    meta['pol_degree'] = pol
-                    meta['cps'] = cps
-                    meta['trend_vals'] = trend_vals
-                    s_data = s_data - trend_vals
-                elif tr_param == 'ets':
-                    from statsmodels.tsa.holtwinters import ExponentialSmoothing
-                    ets_mod = ExponentialSmoothing(s_data, **self.ets_params)
-                    ets_fit = ets_mod.fit()
-                    trend_vals = ets_fit.fittedvalues
-                    meta['ets_model_fit'] = ets_fit
-                    meta['trend_vals'] = trend_vals
-                    s_data = s_data - trend_vals
+                        trend_vals, lr_mod, _ = lr_trend_model(s_valid, degree=pol)
+                    meta["lr_model"] = lr_mod
+                    meta["pol_degree"] = pol
+                    meta["cps"] = cps
+                    meta["trend_vals"] = trend_vals
+                    s_valid = s_valid - trend_vals
+                elif tr_param == "ets":
+                    ctor_kw, fit_kw = _split_ets_params(self.ets_params, s)
+                    ets_fit = ExponentialSmoothing(s_valid, **ctor_kw).fit(**fit_kw)
+                    trend_vals = ets_fit.fittedvalues.to_numpy(dtype=np.float64)
+                    meta["ets_model_fit"] = ets_fit
+                    meta["trend_vals"] = trend_vals
+                    s_valid = s_valid - trend_vals
+                else:
+                    raise ValueError(f"Unknown trend type '{tr_param}' for series '{s}'. Use 'linear', 'ets', or None.")
             else:
-                meta['trend_type'] = None
+                meta["trend_type"] = None
 
-            # Step C: Ordinary Differencing
+            # Step C: Ordinary differencing
             diff_param = self._get_per_series_param(self.difference, s, None)
-            if diff_param is not None:
-                meta['difference'] = diff_param
-                meta['orig_before_diff'] = s_data.tolist()
-                s_data = pd.Series(
-                    np.diff(s_data, n=diff_param, prepend=np.repeat(np.nan, diff_param)),
-                    index=s_data.index
+            if diff_param is not None and diff_param != 0:
+                meta["difference"] = diff_param
+                meta["orig_before_diff"] = s_valid.to_numpy(dtype=np.float64, copy=True)
+                s_valid = pd.Series(
+                    np.diff(s_valid.to_numpy(dtype=np.float64), n=diff_param, prepend=np.repeat(np.nan, diff_param)),
+                    index=valid_idx,
+                    dtype=np.float64,
                 )
             else:
-                meta['difference'] = None
+                meta["difference"] = None
 
-            # Step D: Seasonal Differencing
+            # Step D: Seasonal differencing
             sdiff_param = self._get_per_series_param(self.seasonal_diff, s, None)
-            if sdiff_param is not None:
-                meta['seasonal_diff'] = sdiff_param
-                meta['orig_before_sdiff'] = s_data.tolist()
-                s_data = pd.Series(seasonal_diff(s_data, sdiff_param), index=s_data.index)
+            if sdiff_param is not None and sdiff_param != 0:
+                meta["seasonal_diff"] = sdiff_param
+                meta["orig_before_sdiff"] = s_valid.to_numpy(dtype=np.float64, copy=True)
+                s_valid = pd.Series(seasonal_diff(s_valid, sdiff_param), index=valid_idx, dtype=np.float64)
             else:
-                meta['seasonal_diff'] = None
+                meta["seasonal_diff"] = None
 
-            # Step E: Target Scaling (e.g. StandardScaler, RobustScaler)
+            # Step E: Target scaling
             if isinstance(self.target_scaler, dict):
                 raw_scaler = self.target_scaler.get(s, None)
                 scaler_inst = copy.deepcopy(raw_scaler) if raw_scaler is not None else None
@@ -476,83 +495,104 @@ class panel_forecaster:
                 scaler_inst = copy.deepcopy(self.target_scaler) if self.target_scaler is not None else None
 
             if scaler_inst is not None:
-                meta['scaler'] = scaler_inst
-                valid_mask_s = ~s_data.isna()
+                meta["scaler"] = scaler_inst
+                valid_mask_s = ~s_valid.isna()
                 if np.any(valid_mask_s):
-                    scaled_vals = meta['scaler'].fit_transform(s_data[valid_mask_s].to_numpy().reshape(-1, 1)).ravel()
-                    s_data.loc[valid_mask_s] = scaled_vals
+                    scaled_vals = meta["scaler"].fit_transform(
+                        s_valid.loc[valid_mask_s].to_numpy(dtype=np.float64).reshape(-1, 1)
+                    ).ravel()
+                    s_valid.loc[valid_mask_s] = scaled_vals
             else:
-                meta['scaler'] = None
+                meta["scaler"] = None
 
-            wide_trans[s] = s_data
+            wide_trans.loc[valid_idx, s] = s_valid.to_numpy(dtype=np.float64)
 
         self.wide_trans = wide_trans.copy()
 
-        # 3. Build shared lag & lag_transform feature names and stack per-series matrices vertically (row-wise)
+        # 3. Build shared lag & lag_transform feature names
         self.lag_names = [f"lag_{lag}" for lag in normalized_lags]
-        lag_transform_names = []
         if self.lag_transform is not None:
             for func in self.lag_transform:
-                fname = getattr(func, '__name__', func.__class__.__name__)
+                fname = getattr(func, "__name__", func.__class__.__name__)
                 col_name = f"{fname}"
-                if hasattr(func, 'shift'):
+                if hasattr(func, "shift"):
                     col_name += f"_shift_{func.shift}"
-                if hasattr(func, 'window_size'):
+                if hasattr(func, "window_size"):
                     col_name += f"_{func.window_size}"
-                if hasattr(func, 'quantile'):
+                if hasattr(func, "quantile"):
                     col_name += f"_q{func.quantile}"
-                lag_transform_names.append(col_name)
-        if lag_transform_names:
-            self.lag_names.extend(lag_transform_names)
+                self.lag_names.append(col_name)
 
         self.n_series = len(series_ids)
 
         # Ensure dfc is strictly ordered by series ID and chronological index
-        dfc = dfc.sort_index().sort_values(by=[self.id_col], kind='stable')
+        dfc = dfc.sort_index().sort_values(by=[self.id_col], kind="stable")
 
-        # Map transformed targets (Box-Cox, trend, differencing, scaling) back into dfc[target_col]
-        # using vectorized positional indexing (works on both balanced and unbalanced panels).
+        # Map transformed targets back into dfc via O(N*T) positional indexing
         time_pos = wide_trans.index.get_indexer(dfc.index)
-        col_pos = pd.Index(wide_trans.columns.astype(object)).get_indexer(dfc[self.id_col].astype(object))
-        dfc[self.target_col] = wide_trans.to_numpy(dtype=np.float64)[time_pos, col_pos]
+        col_pos = pd.Index(series_ids, dtype=object).get_indexer(dfc[self.id_col].astype(object))
+        wide_np = wide_trans.to_numpy(dtype=np.float64)
+        dfc[self.target_col] = wide_np[time_pos, col_pos]
 
-        # Build per-series lag & lag_transform blocks aligned to each series' actual timestamps
+        # 4. Build per-series lag & lag_transform matrix in O(N*T) (Rayon-parallel Rust fast path)
         if len(self.lag_names) > 0:
-            id_vals = dfc[self.id_col].astype(object).to_numpy()
-            per_series_blocks = []
-            for s in series_ids:
-                s_pos = time_pos[id_vals == s]
-                s_cols = []
-                if len(normalized_lags) > 0:
-                    for lag in normalized_lags:
-                        s_cols.append(wide_trans[s].shift(lag).to_numpy()[s_pos])
-                if self.lag_transform is not None:
-                    for func in self.lag_transform:
-                        s_cols.append(func(wide_trans[s]).to_numpy()[s_pos])
-                per_series_blocks.append(np.column_stack(s_cols))
-            lagged_values = np.vstack(per_series_blocks)
+            all_rust_tf = (
+                self.lag_transform is None
+                or all(hasattr(f, "_rust_spec") for f in self.lag_transform)
+            )
+            series_2d = np.ascontiguousarray(wide_np.T)  # (N, T_wide)
+
+            if all_rust_tf:
+                rust_specs = [f._rust_spec() for f in self.lag_transform] if self.lag_transform is not None else []
+                feat_3d = _core.panel_build_features_rs(
+                    series_2d, [int(lg) for lg in normalized_lags], rust_specs
+                )  # (N, T_wide, n_feat)
+                lagged_values = feat_3d[col_pos, time_pos]
+            else:
+                T_wide = wide_np.shape[0]
+                n_feat = len(self.lag_names)
+                feat_3d = np.full((self.n_series, T_wide, n_feat), np.nan, dtype=np.float64)
+                for s_idx, s in enumerate(series_ids):
+                    col_arr = series_2d[s_idx]
+                    c_idx = 0
+                    for lg in normalized_lags:
+                        if lg < T_wide:
+                            feat_3d[s_idx, lg:, c_idx] = col_arr[:-lg]
+                        c_idx += 1
+                    if self.lag_transform is not None:
+                        s_series = wide_trans[s]
+                        for func in self.lag_transform:
+                            feat_3d[s_idx, :, c_idx] = np.asarray(func(s_series), dtype=np.float64)
+                            c_idx += 1
+                lagged_values = feat_3d[col_pos, time_pos]
+
             feat_df_stacked = pd.DataFrame(lagged_values, index=dfc.index, columns=self.lag_names)
         else:
             feat_df_stacked = pd.DataFrame(index=dfc.index)
 
-        # Concat using reset_index to guarantee exact 1-to-1 row alignment, then restore original index
         orig_index = dfc.index
         df_all = pd.concat([dfc.reset_index(drop=True), feat_df_stacked.reset_index(drop=True)], axis=1)
         df_all.index = orig_index
 
-        X_all = df_all.drop(columns=[self.target_col]) if self.id_col_encoder is None else df_all.drop(columns=[self.target_col] + [self.id_col]) # drop id_col if id_col_encoder is None (native categorical) to avoid duplicate columns
+        X_all = df_all.drop(columns=[self.target_col]) if self.id_col_encoder is None else df_all.drop(columns=[self.target_col, self.id_col])
         y_all = df_all[self.target_col]
 
-        # Fast Mask Filtering (drop rows with NaNs from lags/differencing)
+        # Record non-ID, non-lag exogenous columns expected at forecast time
+        non_exog = set(self.lag_names) | {self.id_col} | set(self.encoded_id_cols)
+        self._expected_exog_cols = [c for c in X_all.columns if c not in non_exog]
+
         valid_mask = ~(X_all.isna().any(axis=1).to_numpy() | np.isnan(y_all.to_numpy()))
-        # Track exact series ID for every remaining valid row in X (used by predict_in_sample)
-        self.series_id_panel = df_all.loc[valid_mask, self.id_col].to_numpy() # shape (N_valid_rows,)
+        self.series_id_panel = df_all.loc[valid_mask, self.id_col].to_numpy()
 
         return X_all.iloc[valid_mask].copy(), y_all.iloc[valid_mask].copy(), feat_df_stacked
 
+    # ─────────────────────────────────────────────────────────────────────────
+    # FIT
+    # ─────────────────────────────────────────────────────────────────────────
+
     def _fit_estimator(self) -> None:
         """Fit the underlying estimator on already-prepared ``self.X`` and ``self.y``."""
-        fit_kwargs = {}
+        fit_kwargs: Dict[str, Any] = {}
         cat_cols = []
         if self.id_col_encoder is None:
             cat_cols.append(self.id_col)
@@ -576,6 +616,8 @@ class panel_forecaster:
                         self.model.set_params(categorical_features="from_dtype")
                     except Exception:
                         pass
+        elif self.model_name == "CatBoostRegressor":
+            fit_kwargs = {"verbose": False}
 
         self.model_fit = self.model.fit(self.X, self.y, **fit_kwargs)
 
@@ -604,24 +646,48 @@ class panel_forecaster:
         self._fit_estimator()
 
     def fit(self, df: pd.DataFrame) -> None:
-        """
-        Fit the panel forecaster on the input long-format panel DataFrame.
-
-        Parameters
-        ----------
-        df : pd.DataFrame
-            Long-format panel DataFrame containing time index, id_col, and target_col.
-
-        Returns
-        -------
-        None
-        """
+        """Fit the panel forecaster on the input long-format panel DataFrame."""
         self.df_train = df.copy()
         X, y, _ = self.data_prep(df)
         self.X = X
         self.y = y
         self.X_cols = X.columns.tolist()
         self._fit_estimator()
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # FORECAST
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _build_hist_buffer(self, H: int) -> Tuple[np.ndarray, int]:
+        """Build contiguous ``(N, t_init + H)`` history buffer, right-aligning any series with trailing NaNs."""
+        series_ids = self.series_ids
+        N = len(series_ids)
+        wide_arr = self.wide_trans[series_ids].to_numpy(dtype=np.float64)
+        t_init = wide_arr.shape[0]
+        hist_buf = np.empty((N, t_init + H), dtype=np.float64)
+        hist_buf[:, :t_init] = wide_arr.T
+
+        # For unbalanced panels: interpolate any interior missing calendar timestamps
+        # (preserving seasonal lag alignment) and right-align series with trailing NaNs.
+        for s_idx in range(N):
+            row = hist_buf[s_idx, :t_init]
+            if t_init == 0:
+                continue
+            valid_pos = np.flatnonzero(~np.isnan(row))
+            if valid_pos.size == 0:
+                continue
+            first_v = int(valid_pos[0])
+            last_v = int(valid_pos[-1])
+            if valid_pos.size < (last_v - first_v + 1):
+                span = np.arange(first_v, last_v + 1)
+                row[first_v : last_v + 1] = np.interp(span, valid_pos, row[valid_pos])
+            if last_v < t_init - 1:
+                end_len = last_v + 1
+                pad = t_init - end_len
+                shifted = np.full(t_init, np.nan, dtype=np.float64)
+                shifted[pad:] = row[:end_len]
+                hist_buf[s_idx, :t_init] = shifted
+        return hist_buf, t_init
 
     def forecast(
         self,
@@ -630,7 +696,7 @@ class panel_forecaster:
         _prepared_exog: bool = False,
     ) -> Dict[str, np.ndarray]:
         """
-        Recursive multi-step forecast across all panel series using per-series lag buffers.
+        Recursive multi-step forecast across all panel series using zero-copy Rust lag buffers.
 
         Parameters
         ----------
@@ -646,6 +712,14 @@ class panel_forecaster:
         """
         if not hasattr(self, "model_fit"):
             raise ValueError("Model has not been fitted yet. Call .fit() before .forecast().")
+        if isinstance(H, bool) or not isinstance(H, int) or H < 1:
+            raise ValueError("H must be a positive integer >= 1.")
+
+        if exog is None and self._expected_exog_cols:
+            raise ValueError(
+                f"Model was fitted with exogenous features ({self._expected_exog_cols}). "
+                "Please provide `exog` to forecast()."
+            )
 
         if exog is not None:
             if not isinstance(exog, pd.DataFrame):
@@ -654,15 +728,17 @@ class panel_forecaster:
 
         series_ids = self.series_ids
         N = len(series_ids)
-        wide_arr = self.wide_trans[series_ids].to_numpy(dtype=np.float64)
-        t_init = wide_arr.shape[0]
-        hist_buf = np.empty((N, t_init + H), dtype=np.float64)
-        hist_buf[:, :t_init] = wide_arr.T
+        hist_buf, t_init = self._build_hist_buffer(H)
         raw_forecasts = {s: np.empty(H, dtype=np.float64) for s in series_ids}
 
         # Precompute per-step exogenous / ID feature frames once before the H loop
+        x_cols_set = set(self.X_cols)
         if exog is not None:
             idx_list = prep_exog.index.unique().sort_values().tolist()
+            if len(idx_list) < H:
+                raise ValueError(
+                    f"exog contains only {len(idx_list)} unique timestamps, but H={H} forecast steps were requested."
+                )
             groups = {k: g for k, g in prep_exog.groupby(level=0, sort=False)}
             x_var_steps = []
             for t in range(H):
@@ -675,11 +751,15 @@ class panel_forecaster:
                     else:
                         x_var = x_var.copy()
                         x_var[self.id_col] = pd.Categorical(x_var[self.id_col], dtype=self.cat_type)
-                x_var_steps.append(x_var)
+                keep_cols = [c for c in x_var.columns if c in x_cols_set]
+                missing_exog = [c for c in self._expected_exog_cols if c not in keep_cols]
+                if missing_exog:
+                    raise ValueError(f"Exogenous data is missing required feature columns: {missing_exog}")
+                x_var_steps.append(x_var[keep_cols])
             x_var_const = None
         else:
             x_var_const = pd.DataFrame({self.id_col: series_ids})
-            if self.id_col_encoder is not None and hasattr(self, "id_preprocess") and self.id_preprocess is not None:
+            if self.id_col_encoder is not None and self.id_preprocess is not None:
                 X_enc = self.id_preprocess.transform(x_var_const[[self.id_col]])
                 if self.id_col in X_enc.columns:
                     X_enc = X_enc.rename(columns={self.id_col: f"{self.id_col}_encoded"})
@@ -692,13 +772,13 @@ class panel_forecaster:
             self.id_col_encoder is None
             or (self.cat_variables is not None and self.cat_encoder is None)
         )
-        n_lags = len(self.normalized_lags)
         all_rust_tf = (
             self.lag_transform is None
             or all(hasattr(f, "_rust_spec") for f in self.lag_transform)
         )
         rust_specs = [f._rust_spec() for f in self.lag_transform] if (self.lag_transform is not None and all_rust_tf) else []
         norm_lags = [int(lg) for lg in self.normalized_lags]
+        n_lag_cols = len(self.lag_names)
 
         if not has_native_cats:
             step_X = np.empty((N, len(self.X_cols)), dtype=np.float64)
@@ -716,175 +796,187 @@ class panel_forecaster:
                 exog_mats = [xv[exog_cols].to_numpy(dtype=np.float64) for xv in x_var_steps]
             use_ndarray = True
         else:
+            # Precompute base ID/exog frames once; bind contiguous float64 lag block per step (1 block op vs P setitems)
             if x_var_const is not None:
-                const_dict = {c: x_var_const[c].reset_index(drop=True) for c in x_var_const.columns}
-                exog_dicts = None
+                base_const_df = x_var_const.reset_index(drop=True)
+                base_step_dfs = None
+                needs_reorder = (list(base_const_df.columns) + self.lag_names) != self.X_cols
             else:
-                const_dict = None
-                exog_dicts = [{c: xv[c].reset_index(drop=True) for c in xv.columns} for xv in x_var_steps]
+                base_const_df = None
+                base_step_dfs = [xv.reset_index(drop=True) for xv in x_var_steps]
+                needs_reorder = (list(base_step_dfs[0].columns) + self.lag_names) != self.X_cols
 
         for t in range(H):
             curr_len = t_init + t
-            if len(self.lag_names) > 0:
+            if n_lag_cols > 0:
                 if all_rust_tf:
-                    self.lagged_forecasts = _core.panel_step_features_rs(
-                        hist_buf[:, :curr_len], norm_lags, rust_specs
+                    lagged_step = _core.panel_step_features_window_rs(
+                        hist_buf, curr_len, norm_lags, rust_specs
                     )
                 else:
-                    step_lag_rows = []
+                    lagged_step = np.empty((N, n_lag_cols), dtype=np.float64)
                     for s_idx in range(N):
                         s_arr = hist_buf[s_idx, :curr_len]
-                        row_vals = [float(s_arr[curr_len - lg]) for lg in norm_lags]
+                        c_idx = 0
+                        for lg in norm_lags:
+                            lagged_step[s_idx, c_idx] = float(s_arr[curr_len - lg]) if lg <= curr_len else np.nan
+                            c_idx += 1
                         if self.lag_transform is not None:
                             for func in self.lag_transform:
                                 if hasattr(func, "last_value"):
-                                    row_vals.append(func.last_value(s_arr, is_forecast=True))
+                                    lagged_step[s_idx, c_idx] = func.last_value(s_arr, is_forecast=True)
                                 else:
+                                    s_ser = pd.Series(s_arr)
                                     try:
-                                        lag_res = func(s_arr, is_forecast=True)
+                                        lag_res = func(s_ser, is_forecast=True)
                                     except TypeError:
-                                        lag_res = func(s_arr)
-                                    row_vals.append(float(np.asarray(lag_res)[-1]))
-                        step_lag_rows.append(row_vals)
-                    self.lagged_forecasts = np.asarray(step_lag_rows, dtype=np.float64)
+                                        lag_res = func(s_ser)
+                                    lagged_step[s_idx, c_idx] = float(np.asarray(lag_res)[-1])
+                                c_idx += 1
+                self.lagged_forecasts = lagged_step
             else:
-                self.lagged_forecasts = np.empty((N, 0), dtype=np.float64)
+                lagged_step = np.empty((N, 0), dtype=np.float64)
+                self.lagged_forecasts = lagged_step
 
             if not has_native_cats:
+                if not step_X.flags.writeable:
+                    step_X = step_X.copy()
                 if exog_mats is not None:
                     step_X[:, exog_indices] = exog_mats[t]
-                if self.lagged_forecasts.size > 0:
-                    step_X[:, lag_indices] = self.lagged_forecasts
+                if n_lag_cols > 0:
+                    step_X[:, lag_indices] = lagged_step
 
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", UserWarning)
                     if use_ndarray:
                         try:
-                            preds_h = self.model_fit.predict(step_X.copy())
+                            preds_h = self.model_fit.predict(step_X)
                         except (ValueError, KeyError, TypeError):
                             use_ndarray = False
                             preds_h = self.model_fit.predict(pd.DataFrame(step_X, columns=self.X_cols))
                     else:
                         preds_h = self.model_fit.predict(pd.DataFrame(step_X, columns=self.X_cols))
             else:
-                col_dict = dict(const_dict if const_dict is not None else exog_dicts[t])
-                for j, lname in enumerate(self.lag_names):
-                    col_dict[lname] = self.lagged_forecasts[:, j]
-                x_full = pd.DataFrame(col_dict)[self.X_cols]
+                base_df = base_const_df if base_const_df is not None else base_step_dfs[t]
+                if n_lag_cols > 0:
+                    lag_df = pd.DataFrame(lagged_step, columns=self.lag_names)
+                    x_full = pd.concat([base_df, lag_df], axis=1)
+                else:
+                    x_full = base_df
+                if needs_reorder:
+                    x_full = x_full[self.X_cols]
                 preds_h = self.model_fit.predict(x_full)
 
             hist_buf[:, curr_len] = preds_h
             for s_idx, s in enumerate(series_ids):
                 raw_forecasts[s][t] = preds_h[s_idx]
 
+        # ── Per-series post-processing (strict reverse order of data_prep) ────
         forecasts = {}
-        for s_idx, s in enumerate(series_ids):
+        for s in series_ids:
             meta = self.transform_meta[s]
             pred_series = raw_forecasts[s].copy()
 
-            if meta.get('scaler') is not None:
-                pred_series = meta['scaler'].inverse_transform(pred_series.reshape(-1, 1)).ravel()
+            if meta.get("scaler") is not None:
+                pred_series = meta["scaler"].inverse_transform(pred_series.reshape(-1, 1)).ravel()
 
-            if meta.get('seasonal_diff') is not None:
-                pred_series = invert_seasonal_diff(meta['orig_before_sdiff'], pred_series, meta['seasonal_diff'])
+            if meta.get("seasonal_diff") is not None:
+                pred_series = invert_seasonal_diff(meta["orig_before_sdiff"], pred_series, meta["seasonal_diff"])
 
-            if meta.get('difference') is not None:
-                pred_series = undiff_ts(meta['orig_before_diff'], pred_series, n=meta['difference'])
+            if meta.get("difference") is not None:
+                pred_series = undiff_ts(meta["orig_before_diff"], pred_series, n=meta["difference"])
 
-            if meta.get('trend_type') is not None:
-                if meta['trend_type'] == 'linear':
+            if meta.get("trend_type") is not None:
+                if meta["trend_type"] == "linear":
                     trend_fc, _ = forecast_trend(
-                        model=meta['lr_model'], H=H, start=len(meta['orig_series']),
-                        degree=meta['pol_degree'], breakpoints=meta['cps']
+                        model=meta["lr_model"], H=H, start=meta["n_valid_obs"],
+                        degree=meta["pol_degree"], breakpoints=meta["cps"]
                     )
-                elif meta['trend_type'] == 'ets':
-                    trend_fc = meta['ets_model_fit'].forecast(H).values
+                else:
+                    trend_fc = np.asarray(meta["ets_model_fit"].forecast(H), dtype=np.float64)
                 pred_series = pred_series + trend_fc
 
-            if meta.get('box_cox', False):
-                lmda = meta['lmda']
-                if lmda is not None and lmda != 0:
-                    min_val = -1.0 / lmda + 1e-6 if lmda > 0 else -1e6
-                    pred_series = np.maximum(pred_series, min_val)
+            if meta.get("box_cox", False):
+                pred_series = _clamp_boxcox(pred_series, meta["lmda"])
                 pred_series = back_box_cox_transform(
-                    y_pred=pred_series, lmda=meta['lmda'],
-                    shift=meta['is_zero'], box_cox_biasadj=meta.get('biasadj', False)
+                    y_pred=pred_series, lmda=meta["lmda"],
+                    shift=meta["is_zero"], box_cox_biasadj=meta.get("biasadj", False)
                 )
 
-            pred_series = np.nan_to_num(pred_series, nan=0.0, posinf=0.0, neginf=0.0)
-            if not meta.get('has_neg', False):
+            if not meta.get("has_neg", False):
                 pred_series = np.clip(pred_series, a_min=0.0, a_max=None)
             forecasts[s] = pred_series
 
         return forecasts
 
+    # ─────────────────────────────────────────────────────────────────────────
+    # IN-SAMPLE PREDICTIONS
+    # ─────────────────────────────────────────────────────────────────────────
+
     def predict_in_sample(self) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
         """
-        Computes in-sample fitted values and residuals for each series on the original scale.
+        Compute in-sample fitted values and residuals for each series on the original scale.
 
         Returns
         -------
         fitted_values : Dict[str, np.ndarray]
             Dictionary of in-sample fitted values per series.
         residuals : Dict[str, np.ndarray]
-            Dictionary of in-sample residuals (actual - fitted) per series.
+            Dictionary of in-sample residuals (actual - fitted) per series (NaN-free).
         """
         if not hasattr(self, "model_fit"):
             raise ValueError("Model has not been fitted yet. Call .fit() before .predict_in_sample().")
 
         series_ids = self.series_ids
-        fitted_dict = {}
-        resid_dict = {}
+        fitted_dict: Dict[str, np.ndarray] = {}
+        resid_dict: Dict[str, np.ndarray] = {}
 
-        raw_in_sample = self.model_fit.predict(self.X)
+        raw_in_sample = np.asarray(self.model_fit.predict(self.X), dtype=np.float64)
+        y_vals = self.y.to_numpy(dtype=np.float64)
+        x_index = self.X.index
 
-        df_preds = pd.DataFrame({
-            'pred': raw_in_sample,
-            'actual': self.y.values
-        }, index=self.X.index)
-
-        for s_idx, s in enumerate(series_ids):
+        for s in series_ids:
             meta = self.transform_meta[s]
-            # Exact row-to-series mapping via self.series_id_panel (encoder-agnostic)
             s_mask = (self.series_id_panel == s)
+            if not np.any(s_mask):
+                continue
 
-            s_df = df_preds[s_mask]
-            if len(s_df) > 0:
-                sub_preds = s_df['pred'].values.copy()
-                sub_y = s_df['actual'].values.copy()
+            sub_preds = raw_in_sample[s_mask].copy()
+            sub_y = y_vals[s_mask].copy()
+            s_idx_vals = x_index[s_mask]
 
-                if meta.get('scaler') is not None:
-                    sub_preds = meta['scaler'].inverse_transform(sub_preds.reshape(-1, 1)).ravel()
-                    sub_y = meta['scaler'].inverse_transform(sub_y.reshape(-1, 1)).ravel()
+            if meta.get("scaler") is not None:
+                sub_preds = meta["scaler"].inverse_transform(sub_preds.reshape(-1, 1)).ravel()
+                sub_y = meta["scaler"].inverse_transform(sub_y.reshape(-1, 1)).ravel()
 
-                resid_pre_bc = sub_y - sub_preds
-                orig_vals = meta['orig_series'].loc[s_df.index].to_numpy(dtype=np.float64)
+            resid_pre_bc = sub_y - sub_preds
+            orig_vals = meta["orig_series"].loc[s_idx_vals].to_numpy(dtype=np.float64)
 
-                if meta.get('box_cox', False):
-                    bc_actual = meta['after_boxcox'].loc[s_df.index].to_numpy(dtype=np.float64)
-                    bc_fitted = bc_actual - resid_pre_bc
-                    lmda = meta['lmda']
-                    if lmda is not None and lmda != 0:
-                        min_val = -1.0 / lmda + 1e-6 if lmda > 0 else -1e6
-                        bc_fitted = np.maximum(bc_fitted, min_val)
-                    sub_preds = back_box_cox_transform(
-                        y_pred=bc_fitted, lmda=meta['lmda'],
-                        shift=meta['is_zero'], box_cox_biasadj=meta.get('biasadj', False)
-                    )
-                else:
-                    sub_preds = orig_vals - resid_pre_bc
+            if meta.get("box_cox", False):
+                bc_actual = meta["after_boxcox"].loc[s_idx_vals].to_numpy(dtype=np.float64)
+                bc_fitted = _clamp_boxcox(bc_actual - resid_pre_bc, meta["lmda"])
+                sub_preds = back_box_cox_transform(
+                    y_pred=bc_fitted, lmda=meta["lmda"],
+                    shift=meta["is_zero"], box_cox_biasadj=meta.get("biasadj", False)
+                )
+            else:
+                sub_preds = orig_vals - resid_pre_bc
 
-                sub_preds = np.nan_to_num(sub_preds, nan=0.0, posinf=0.0, neginf=0.0)
-                if not meta.get('has_neg', False):
-                    sub_preds = np.clip(sub_preds, a_min=0.0, a_max=None)
-                sub_resid = orig_vals - sub_preds
+            if not meta.get("has_neg", False):
+                sub_preds = np.clip(sub_preds, a_min=0.0, a_max=None)
+            sub_resid = orig_vals - sub_preds
 
-                fitted_dict[s] = sub_preds
-                resid_dict[s] = sub_resid
+            fitted_dict[s] = sub_preds
+            resid_dict[s] = sub_resid
 
         self.fitted_values = fitted_dict
         self.residuals = resid_dict
+        self.in_samp_resids = resid_dict
         return fitted_dict, resid_dict
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # CROSS-VALIDATION
+    # ─────────────────────────────────────────────────────────────────────────
 
     def cross_validate(
         self,
@@ -898,47 +990,33 @@ class panel_forecaster:
     ) -> pd.DataFrame:
         """
         Expanding-window cross-validation evaluated across all series in the panel.
-
-        Parameters
-        ----------
-        df : pd.DataFrame
-            Long-format panel DataFrame containing time index, id_col, and target_col.
-        cv_split : int
-            Number of cross-validation folds.
-        test_size : int
-            Number of time steps in the test set for each fold.
-        metrics : List[Callable]
-            List of metric functions to evaluate predictions (e.g., MAE, RMSE, MASE).
-        step_size : int, optional
-            Step size for expanding window. If None, defaults to test_size.
-        ref_series_id : str, optional
-            Reference series ID to determine cutoff dates for cross-validation. If None, the series with the fewest observations is used.
-        n_jobs : int, default 1
-            Number of parallel workers across independent CV folds (``-1`` uses all CPUs).
-
-        Returns
-        -------
-        pd.DataFrame
-            DataFrame containing detailed cross-validation results with columns: fold, id_col, cutoff_date, horizon, y_true, y_pred.
         """
         dfc = df.copy().sort_index(kind="stable")
-        series_ids = sorted(dfc[self.id_col].unique().tolist())
+        series_ids = sorted(dfc[self.id_col].dropna().unique().tolist())
 
         if ref_series_id is None:
-            ref_series_id = min(series_ids, key=lambda s: len(dfc[dfc[self.id_col] == s]))
+            counts = dfc[self.id_col].value_counts()
+            ref_series_id = min(series_ids, key=lambda s: int(counts.get(s, 0)))
+        elif ref_series_id not in series_ids:
+            raise ValueError(f"ref_series_id '{ref_series_id}' not found in column '{self.id_col}'.")
+
         ref_df = dfc[dfc[self.id_col] == ref_series_id]
 
         splitter = SplitTimeSeries(n_splits=cv_split, test_size=test_size, step_size=step_size)
         splits = list(splitter.split(ref_df))
 
-        metric_names = [getattr(m, '__name__', m.__class__.__name__) for m in metrics]
+        if not isinstance(metrics, (list, tuple)):
+            metrics = [metrics]
+        metric_names = [getattr(m, "__name__", m.__class__.__name__) for m in metrics]
         fold_scores = {mname: {s: [] for s in series_ids} for mname in metric_names}
+        exog_cols_present = [c for c in dfc.columns if c not in (self.id_col, self.target_col)]
 
         def _run_fold(fold_args, template):
             fold, train_idx, test_idx = fold_args
             cutoff = ref_df.index[train_idx[-1]]
             test_dates = ref_df.index[test_idx]
             H_fold = len(test_dates)
+            date_to_h = {d: h_i for h_i, d in enumerate(test_dates)}
 
             train_df = dfc[dfc.index <= cutoff]
             test_df = dfc[dfc.index.isin(test_dates)]
@@ -946,41 +1024,50 @@ class panel_forecaster:
             forecaster = copy.deepcopy(template)
             forecaster.fit(train_df)
 
-            fold_exog = test_df.drop(columns=[self.target_col])
-            if fold_exog.empty:
-                fold_exog = None
-
+            fold_exog = test_df.drop(columns=[self.target_col]) if exog_cols_present else None
             preds = forecaster.forecast(H=H_fold, exog=fold_exog)
 
-            fold_rows = []
+            train_groups = {k: g for k, g in train_df.groupby(self.id_col, sort=False, observed=False)}
+            test_groups = {k: g for k, g in test_df.groupby(self.id_col, sort=False, observed=False)}
+
+            fold_frames = []
             s_scores = {}
             for s in series_ids:
-                s_test = test_df[test_df[self.id_col] == s]
-                y_true = s_test[self.target_col].values
-                y_pred = preds[s][:len(y_true)]
+                if s not in preds or s not in test_groups:
+                    continue
+                s_test = test_groups[s]
+                if len(s_test) == 0:
+                    continue
 
-                for h_idx, (d, yt, yp) in enumerate(zip(s_test.index, y_true, y_pred)):
-                    fold_rows.append({
-                        'fold': fold + 1,
-                        self.id_col: s,
-                        'cutoff_date': cutoff,
-                        'horizon': h_idx + 1,
-                        'y_true': yt,
-                        'y_pred': yp
-                    })
+                h_pos = np.fromiter((date_to_h[d] for d in s_test.index), dtype=np.intp, count=len(s_test))
+                y_true = s_test[self.target_col].to_numpy(dtype=np.float64)
+                y_pred = preds[s][h_pos]
 
-                s_train = train_df[train_df[self.id_col] == s]
-                y_train_s = s_train[self.target_col].values
+                fold_frames.append(pd.DataFrame({
+                    "fold": np.full(len(y_true), fold + 1, dtype=np.int64),
+                    self.id_col: [s] * len(y_true),
+                    "cutoff_date": np.repeat(cutoff, len(y_true)),
+                    "horizon": h_pos + 1,
+                    "y_true": y_true,
+                    "y_pred": y_pred,
+                }))
+
+                s_train = train_groups.get(s)
+                y_train_s = s_train[self.target_col].to_numpy(dtype=np.float64) if s_train is not None else np.array([], dtype=np.float64)
                 sc_list = []
                 for mfunc, mname in zip(metrics, metric_names):
-                    try:
-                        score = mfunc(y_true, y_pred, y_train=y_train_s)
-                    except TypeError:
-                        score = mfunc(y_true, y_pred)
+                    if mname in ("MASE", "SMAE", "SRMSE", "RMSSE"):
+                        score = mfunc(y_true, y_pred, y_train_s)
+                    else:
+                        try:
+                            score = mfunc(y_true, y_pred, y_train=y_train_s)
+                        except TypeError:
+                            score = mfunc(y_true, y_pred)
                     sc_list.append(score)
                 s_scores[s] = sc_list
 
-            return fold_rows, s_scores
+            fold_df = pd.concat(fold_frames, ignore_index=True) if fold_frames else pd.DataFrame()
+            return fold_df, s_scores
 
         fold_items = [(fold, tr_i, te_i) for fold, (tr_i, te_i) in enumerate(splits)]
         template = copy.deepcopy(self)
@@ -994,33 +1081,34 @@ class panel_forecaster:
             prefer=prefer,
         )
 
-        rows = []
-        for fold_rows, s_scores in fold_outputs:
-            rows.extend(fold_rows)
-            for s in series_ids:
-                for mname, sc in zip(metric_names, s_scores[s]):
+        cv_frames = []
+        for fold_df, s_scores in fold_outputs:
+            if not fold_df.empty:
+                cv_frames.append(fold_df)
+            for s, sc_list in s_scores.items():
+                for mname, sc in zip(metric_names, sc_list):
                     fold_scores[mname][s].append(sc)
 
-        df_detailed = pd.DataFrame(rows)
+        df_detailed = pd.concat(cv_frames, ignore_index=True) if cv_frames else pd.DataFrame(
+            columns=["fold", self.id_col, "cutoff_date", "horizon", "y_true", "y_pred"]
+        )
 
         summary_dict = {}
         for s in series_ids:
-            summary_dict[s] = {mname: np.mean(fold_scores[mname][s]) for mname in metric_names}
-
-        summary_dict["overall"] = {mname: np.mean([np.mean(fold_scores[mname][s]) for s in series_ids]) for mname in metric_names}
+            summary_dict[s] = {
+                mname: (float(np.mean(fold_scores[mname][s])) if fold_scores[mname][s] else np.nan)
+                for mname in metric_names
+            }
+        summary_dict["overall"] = {
+            mname: float(np.nanmean([summary_dict[s][mname] for s in series_ids]))
+            for mname in metric_names
+        }
         self.cv_summary = pd.DataFrame(summary_dict)
 
         return df_detailed
 
     def get_name(self) -> str:
-        """
-        Return the model class identifier string.
-
-        Returns
-        -------
-        str
-            Name of the forecaster class ('panel_forecaster').
-        """
+        """Return the model class identifier string."""
         return "panel_forecaster"
 
 

@@ -237,8 +237,8 @@ pub fn ms_arr_em_fit<'py>(
             }
 
             // M-step: weighted ridge regression and state variances
-            let mut total_weighted_resid = 0.0_f64;
-            let mut total_weights = 0.0_f64;
+            let mut total_unnorm_resid = 0.0_f64;
+            let mut total_unnorm_weights = 0.0_f64;
 
             for s in 0..n_states {
                 let mut w_sum = 0.0_f64;
@@ -278,46 +278,50 @@ pub fn ms_arr_em_fit<'py>(
                 }
 
                 let mut w_resid_sum = 0.0_f64;
-                let mut norm_w_sum = 0.0_f64;
                 for t in 0..t_len {
                     let mut mu = 0.0_f64;
                     for k in 0..p_len {
                         mu += x_view[(t, k)] * coeffs[(s, k)];
                     }
                     let r = y_view[t] - mu;
-                    let wt = w_buf[t];
-                    w_resid_sum += wt * r * r;
-                    norm_w_sum += wt;
+                    w_resid_sum += w_buf[t] * r * r;
                 }
 
                 if switching_var {
-                    let denom_df = (norm_w_sum - (p_len as f64)).max(1.0);
-                    let var_s = (w_resid_sum / denom_df).max(var_floor);
+                    // Exact EM MLE regime variance (w_buf sums to 1.0)
+                    let var_s = w_resid_sum.max(var_floor);
                     stds[s] = var_s.sqrt();
                 } else {
-                    total_weighted_resid += w_resid_sum;
-                    total_weights += norm_w_sum;
+                    // Accumulate occupancy-weighted unnormalized squared residuals across regimes
+                    total_unnorm_resid += w_sum * w_resid_sum;
+                    total_unnorm_weights += w_sum;
                 }
             }
 
             if !switching_var {
-                let denom_df = total_weights - (p_len as f64);
-                let pooled_var = if denom_df.abs() < 1e-12 {
-                    var_floor
-                } else {
-                    (total_weighted_resid / denom_df).max(var_floor)
-                };
+                let denom_df = (total_unnorm_weights - (p_len as f64)).max(1.0);
+                let pooled_var = (total_unnorm_resid / denom_df).max(var_floor);
                 let pooled_std = pooled_var.sqrt();
                 for s in 0..n_states {
                     stds[s] = pooled_std;
                 }
             }
 
+            log_likelihoods.push(last_ll);
             if it > 10 && (last_ll - prev_ll).abs() < tol {
                 break;
             }
-            log_likelihoods.push(last_ll);
             prev_ll = last_ll;
+        }
+
+        // Refresh E-step quantities on the final converged M-step parameters so outputs are self-consistent
+        if n_iter > 0 {
+            let (est, _) = e_step_core(&x_view, &y_view, &coeffs, &stds, &pi, &a, false);
+            last_ll = est.loglik;
+            last_log_forward = est.log_forward;
+            last_log_backward = est.log_backward;
+            last_posterior = est.gamma;
+            last_fitted = est.fitted;
         }
 
         (

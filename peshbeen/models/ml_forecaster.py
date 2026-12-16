@@ -10,13 +10,10 @@ from sklearn.linear_model import LinearRegression, Ridge, Lasso, ElasticNet
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from ..model_selection import SplitTimeSeries
 from ..statstools import lr_trend_model, forecast_trend
-from ..transformations import (box_cox_transform, back_box_cox_transform,
-                                      rolling_quantile, expanding_mean, expanding_std, expanding_quantile)
+from ..transformations import box_cox_transform, back_box_cox_transform, rolling_quantile, expanding_mean, expanding_std, expanding_quantile
 from ..helpers import seasonal_diff, undiff_ts, invert_seasonal_diff, _run_parallel, _prefer_threads_for_model, _cap_model_inner_threads, _resolve_n_jobs
 from sklearn.compose import ColumnTransformer
-# dot not show warnings
 import warnings
-warnings.filterwarnings("ignore")
 
 class ml_forecaster:
 
@@ -56,13 +53,13 @@ class ml_forecaster:
         seasonal_diff : int, optional
             Seasonal period for seasonal differencing (e.g. 12 for monthly data with yearly seasonality). Default is None (no seasonal differencing).
         trend : str, optional
-            Trend strategy to use. Options are 'linear' for linear trend removal, 'ets' for ETS-based trend removal, 'feature_lr' for using linear trend components as features, and 'feature_ets' for using ETS trend components as features. Default is None (no trend handling).
+            Trend removal strategy to use. Options are 'linear' for polynomial/piecewise linear trend removal and 'ets' for ETS-based trend removal. Default is None (no trend handling).
         pol_degree : int, optional
-            Degree of polynomial trend to fit when using 'linear' or 'feature_lr' trend strategy. Default is 1 (linear trend).
+            Degree of polynomial trend to fit when using 'linear' trend strategy. Default is 1 (linear trend).
         ets_params : Dict[str, Any], optional
             Dictionary of parameters for the ExponentialSmoothing model when using 'ets' trend strategy. The keys should be the parameter names and the values should be the parameter values. Default is None (use default ETS parameters).
         change_points : list of int, optional
-            List of indices in the time series where change points occur for piecewise linear trend fitting. Only used when trend strategy is 'linear' or 'feature_lr'. Default is None (no change points, fit a single linear trend).
+            List of indices in the time series where change points occur for piecewise linear trend fitting. Only used when trend strategy is 'linear'. Default is None (no change points, fit a single linear trend).
         box_cox : bool or float or int, optional
             Whether to apply Box-Cox transformation to the target variable. If a float or int value is provided, it will be used as the lambda parameter for the Box-Cox transformation. If True, the lambda parameter will be estimated from the data.
         box_cox_biasadj : bool, optional
@@ -115,7 +112,9 @@ class ml_forecaster:
             self.lamda = None
         elif isinstance(box_cox, (float, int)):
             self.box_cox = True
-            self.lamda = box_cox
+            self.lamda = float(box_cox)
+        else:
+            raise TypeError("box_cox must be a bool or numeric lambda value.")
         self.biasadj = box_cox_biasadj
         self.difference = difference
         self.season_diff = seasonal_diff
@@ -148,12 +147,19 @@ class ml_forecaster:
         # ── lags ──────────────────────────────────────────────────────────────
         if lags is None:
             self.n_lag = None
+        elif isinstance(lags, bool):
+            raise TypeError("lags must be an int or a list of ints, not a bool.")
         elif isinstance(lags, int):
+            if lags < 1:
+                raise ValueError("lags must be a positive integer >= 1.")
             self.n_lag = list(range(1, lags + 1))
         elif isinstance(lags, list):
-            if not all(isinstance(l, int) for l in lags):
+            if not all(isinstance(l, int) and not isinstance(l, bool) for l in lags):
                 raise TypeError("lags list must contain only integers.")
-            self.n_lag = lags
+            if any(l < 1 for l in lags):
+                raise ValueError("All elements in lags list must be >= 1.")
+            dedup_lags = list(dict.fromkeys(lags))
+            self.n_lag = dedup_lags if len(dedup_lags) > 0 else None
         else:
             raise TypeError("lags must be an int or a list of ints.")
         
@@ -183,13 +189,14 @@ class ml_forecaster:
             dfc = self.create_encoded_features(dfc)
 
         if self.target_col not in dfc.columns:
-            return dfc.dropna()
+            return dfc
         
         self.orig_target = dfc[self.target_col].values # store for generating in sample residuals later
+        self.has_neg = bool(np.any(self.orig_target < 0))
         # ── Box-Cox ───────────────────────────────────────────────────────────
         if self.box_cox:
-            self.is_zero = np.any(np.array(dfc[self.target_col]) < 1)
-            self.trans_data, self.lamda = box_cox_transform(
+            self.is_zero = bool(np.any(np.asarray(dfc[self.target_col]) < 1))
+            self.trans_data, self.fitted_lamda = box_cox_transform(
                 x=dfc[self.target_col], shift=self.is_zero, box_cox_lmda=self.lamda
             )
             dfc[self.target_col] = self.trans_data
@@ -226,7 +233,7 @@ class ml_forecaster:
 
         # ── Ordinary differencing ─────────────────────────────────────────────
         if self.difference is not None or self.season_diff is not None:
-            self.orig = dfc[self.target_col].tolist()
+            self.orig = dfc[self.target_col].to_numpy(dtype=np.float64, copy=True)
             if self.difference is not None:
                 dfc[self.target_col] = np.diff(
                     dfc[self.target_col], n=self.difference,
@@ -235,25 +242,33 @@ class ml_forecaster:
 
         # ── Seasonal differencing ─────────────────────────────────────────────
             if self.season_diff is not None:
-                self.orig_d = dfc[self.target_col].tolist()
+                self.orig_d = dfc[self.target_col].to_numpy(dtype=np.float64, copy=True)
                 dfc[self.target_col] = seasonal_diff(dfc[self.target_col], self.season_diff)
 
-        # ── Lag features ──────────────────────────────────────────────────────
+        # Snapshot full pre-lag target history (on model scale) for consistent expanding transforms in forecast()
+        self._y_hist = dfc[self.target_col].dropna().to_numpy(dtype=np.float64, copy=True)
+
+        # ── Lag features & Lag transforms (batched to avoid DataFrame fragmentation) ──
+        new_cols = {}
+        target_s = dfc[self.target_col]
         if self.n_lag is not None:
             for lag in self.n_lag:
-                dfc[f"{self.target_col}_lag_{lag}"] = dfc[self.target_col].shift(lag)
+                new_cols[f"{self.target_col}_lag_{lag}"] = target_s.shift(lag)
 
-        # ── Lag transforms ────────────────────────────────────────────────────
         if self.lag_transform is not None:
             for func in self.lag_transform:
                 if isinstance(func, (expanding_std, expanding_mean)):
-                    dfc[f"{func.__class__.__name__}_shift_{func.shift}"] = func(dfc[self.target_col])
+                    col_name = f"{func.__class__.__name__}_shift_{func.shift}"
                 elif isinstance(func, expanding_quantile):
-                    dfc[f"{func.__class__.__name__}_shift_{func.shift}_q{func.quantile}"] = func(dfc[self.target_col])
+                    col_name = f"{func.__class__.__name__}_shift_{func.shift}_q{func.quantile}"
                 elif isinstance(func, rolling_quantile):
-                    dfc[f"{func.__class__.__name__}_{func.window_size}_shift_{func.shift}_q{func.quantile}"] = func(dfc[self.target_col])
+                    col_name = f"{func.__class__.__name__}_{func.window_size}_shift_{func.shift}_q{func.quantile}"
                 else:
-                    dfc[f"{func.__class__.__name__}_{func.window_size}_shift_{func.shift}"] = func(dfc[self.target_col])
+                    col_name = f"{func.__class__.__name__}_{func.window_size}_shift_{func.shift}"
+                new_cols[col_name] = func(target_s)
+
+        if new_cols:
+            dfc = pd.concat([dfc, pd.DataFrame(new_cols, index=dfc.index)], axis=1)
 
         return dfc.dropna()
 
@@ -298,10 +313,12 @@ class ml_forecaster:
         """Fit the underlying regressor on pre-built `(X, y)` matrices."""
         fit_kwargs = {}
 
-        if self.model_name == "LGBMRegressor" and self.cat_encoder is None:
+        if self.model_name == "LGBMRegressor" and self.cat_encoder is None and self.cat_variables is not None:
             fit_kwargs = {"categorical_feature": self.cat_variables}
-        elif self.model_name == "CatBoostRegressor" and self.cat_encoder is None:
-            fit_kwargs = {"cat_features": self.cat_variables, "verbose": False}
+        elif self.model_name == "CatBoostRegressor":
+            fit_kwargs = {"verbose": False}
+            if self.cat_encoder is None and self.cat_variables is not None:
+                fit_kwargs["cat_features"] = self.cat_variables
         elif self.model_name == "XGBRegressor" and self.cat_encoder is None:
             if hasattr(self.model, "set_params") and not getattr(self.model, "enable_categorical", False):
                 try:
@@ -316,6 +333,7 @@ class ml_forecaster:
                     pass
 
         self.model_fit = self.model.fit(X, y, **fit_kwargs)
+        self._ic_rss_cache = None
 
     def _prepare_fold(
         self,
@@ -384,20 +402,30 @@ class ml_forecaster:
         if not hasattr(self, "model_fit"):
             raise ValueError("Model has not been fitted yet. Call .fit() before predict_in_sample().")
         
-        fitted_values = self.model_fit.predict(self.X)
+        fitted_values = np.asarray(self.model_fit.predict(self.X), dtype=float)
         fit_len = len(fitted_values)
-        self.in_samp_resids = self.y - fitted_values
+        resid_trans = np.asarray(self.y, dtype=float) - fitted_values
         if not self.box_cox:
-            self.fitted_values = self.orig_target[-fit_len:] + self.in_samp_resids # start with original target values and add residuals to get fitted values in original scale (after all transformations are inverted in the correct order below)
-            
+            fitted_orig = self.orig_target[-fit_len:] - resid_trans
+            self.in_samp_resids = resid_trans
         else:
-            bc_fitted= self.trans_data[-fit_len:] + self.in_samp_resids
-            self.fitted_values = back_box_cox_transform(
-                y_pred=bc_fitted, lmda=self.lamda,
-                shift=self.is_zero)
-            self.in_samp_resids = self.orig_target[-fit_len:] - self.fitted_values
-        # add NaNs for the initial periods where fitted values are not available due to lag features        if fit_len < len(self.orig_target):
-        self.fitted_values = np.concatenate([np.repeat(np.nan, len(self.orig_target) - fit_len), self.fitted_values])
+            lmda = getattr(self, "fitted_lamda", self.lamda)
+            bc_fitted = self.trans_data[-fit_len:] - resid_trans
+            if lmda is not None and lmda > 0:
+                bc_fitted = np.maximum(bc_fitted, -1.0 / lmda + 1e-6)
+            elif lmda is not None and lmda < 0:
+                bc_fitted = np.minimum(bc_fitted, -1.0 / lmda - 1e-6)
+            fitted_orig = back_box_cox_transform(
+                y_pred=bc_fitted, lmda=lmda,
+                shift=self.is_zero, box_cox_biasadj=self.biasadj,
+            )
+            self.in_samp_resids = self.orig_target[-fit_len:] - fitted_orig
+
+        if fit_len < len(self.orig_target):
+            self.fitted_values = np.concatenate([np.full(len(self.orig_target) - fit_len, np.nan), fitted_orig])
+        else:
+            self.fitted_values = fitted_orig
+        return self.fitted_values
 
     # ─────────────────────────────────────────────────────────────────────────
     # INFORMATION CRITERIA
@@ -413,7 +441,10 @@ class ml_forecaster:
     def _ic_base(self):
         k = self._k()
         n = len(self.y)
-        rss = np.sum((self.y.to_numpy() - self.model_fit.predict(self.X)) ** 2)
+        rss = getattr(self, "_ic_rss_cache", None)
+        if rss is None:
+            rss = max(float(np.sum((self.y.to_numpy() - self.model_fit.predict(self.X)) ** 2)), 1e-12)
+            self._ic_rss_cache = rss
         return k, n, rss
 
     @property
@@ -425,7 +456,10 @@ class ml_forecaster:
     def aicc(self) -> float:
         k, n, rss = self._ic_base()
         aic = n * np.log(rss / n) + 2 * k
-        return aic + (2 * k * (k + 1)) / (n - k - 1)
+        denom = n - k - 1
+        if denom <= 0:
+            return float(np.inf)
+        return aic + (2 * k * (k + 1)) / denom
 
     @property
     def bic(self) -> float:
@@ -465,15 +499,32 @@ class ml_forecaster:
         np.ndarray
             Forecast values of length `H`.
         """
-        # ── Prepare exog ──────────────────────────────────────────────────────
+        # ── Prepare & align exog ──────────────────────────────────────────────
         if exog is not None and not _prepared_exog:
             if self.cat_variables is not None:
                 exog = self.data_prep(exog)
 
-        # Rolling lag history (preallocated buffer)
-        t_init = len(self.y)
+        n_lag = len(self.n_lag) if self.n_lag is not None else 0
+        n_tf = len(self.lag_transform) if self.lag_transform is not None else 0
+        cols = list(self.X.columns)
+        expected_exog_cols = cols[:len(cols) - (n_lag + n_tf)]
+
+        if exog is not None:
+            if len(exog) < H:
+                raise ValueError(f"exog has {len(exog)} rows, which is fewer than forecast horizon H={H}.")
+            if isinstance(exog, pd.DataFrame):
+                missing_cols = [c for c in expected_exog_cols if c not in exog.columns]
+                if missing_cols:
+                    raise ValueError(f"Missing exogenous columns in forecast exog: {missing_cols}")
+                exog = exog[expected_exog_cols]
+
+        # Rolling lag history (preallocated buffer from full pre-lag series on model scale)
+        y_hist = getattr(self, "_y_hist", None)
+        if y_hist is None:
+            y_hist = np.asarray(self.y, dtype=np.float64)
+        t_init = len(y_hist)
         y_buf = np.empty(t_init + H, dtype=np.float64)
-        y_buf[:t_init] = self.y
+        y_buf[:t_init] = y_hist
 
         # ── Pre-compute trend forecasts ───────────────────────────────────────
         if self.trend is not None:
@@ -482,7 +533,7 @@ class ml_forecaster:
                     model=self.lr_model, H=H, start=self.len,
                     degree=self.pol, breakpoints=self.cps
                 )
-            else:  # ets or feature_ets
+            else:  # ets
                 trend_forecast = np.array(self.ets_model_fit.forecast(H))
 
         # ── Recursive forecast loop ───────────────────────────────────────────
@@ -493,20 +544,48 @@ class ml_forecaster:
             and self.cat_variables is not None
         )
         n_exo = exog.shape[1] if exog is not None else 0
-        n_lag = len(self.n_lag) if self.n_lag is not None else 0
-        n_tf = len(self.lag_transform) if self.lag_transform is not None else 0
         n_feat = n_exo + n_lag + n_tf
-        cols = list(self.X.columns)
 
-        if not has_native_cats:
+        if n_lag == 0 and n_tf == 0 and exog is not None:
+            # Non-recursive fast path: single vectorized predict call across all H steps
+            if has_native_cats:
+                cat_set = set(self.cat_variables or [])
+                exog_batch = exog.iloc[:H].copy()
+                for c in exog_batch.columns:
+                    if c in cat_set:
+                        dt = self.X[c].dtype if hasattr(self, "X") and c in self.X.columns and isinstance(self.X[c].dtype, pd.CategoricalDtype) else "category"
+                        exog_batch[c] = exog_batch[c].astype(dt)
+                    else:
+                        exog_batch[c] = exog_batch[c].astype("float64")
+                predictions = np.asarray(self.model_fit.predict(exog_batch[cols]), dtype=np.float64)[:H]
+            else:
+                exog_arr = np.asarray(exog.iloc[:H] if isinstance(exog, pd.DataFrame) else exog[:H], dtype=np.float64)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    try:
+                        predictions = np.asarray(self.model_fit.predict(exog_arr), dtype=np.float64)[:H]
+                    except (ValueError, KeyError, TypeError):
+                        predictions = np.asarray(self.model_fit.predict(pd.DataFrame(exog_arr, columns=cols)), dtype=np.float64)[:H]
+        elif not has_native_cats:
             exog_arr = np.asarray(exog, dtype=np.float64) if exog is not None else None
             row_buf = np.empty((1, n_feat), dtype=np.float64)
             use_ndarray = True
+            # Direct dot-product fast path for linear estimators avoids per-step sklearn validation overhead
+            is_fast_linear = (
+                isinstance(self.model_fit, (LinearRegression, Ridge, Lasso, ElasticNet))
+                and hasattr(self.model_fit, "coef_")
+                and hasattr(self.model_fit, "intercept_")
+            )
+            if is_fast_linear:
+                lin_coef = np.asarray(self.model_fit.coef_, dtype=np.float64).ravel()
+                lin_intercept = float(np.asarray(self.model_fit.intercept_).ravel()[0])
 
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
                 for i in range(H):
                     curr_len = t_init + i
+                    if not row_buf.flags.writeable:
+                        row_buf = row_buf.copy()
                     pos = 0
                     if exog_arr is not None:
                         row_buf[0, :n_exo] = exog_arr[i]
@@ -523,9 +602,11 @@ class ml_forecaster:
                             else:
                                 row_buf[0, pos + idx_tf] = float(np.asarray(func(hist_view, is_forecast=True))[-1])
 
-                    if use_ndarray:
+                    if is_fast_linear:
+                        pred = float(np.dot(row_buf[0], lin_coef) + lin_intercept)
+                    elif use_ndarray:
                         try:
-                            pred = float(self.model_fit.predict(row_buf.copy())[0])
+                            pred = float(self.model_fit.predict(row_buf)[0])
                         except (ValueError, KeyError, TypeError):
                             use_ndarray = False
                             df_inp = pd.DataFrame(row_buf, columns=cols)
@@ -579,28 +660,34 @@ class ml_forecaster:
         # ── Post-processing ───────────────────────────────────────────────────
         forecasts = predictions
 
-        # Add back removed trend
+        # 1. Invert seasonal differencing
+        if self.season_diff is not None:
+            forecasts = invert_seasonal_diff(self.orig_d, forecasts, self.season_diff)
+
+        # 2. Invert ordinary differencing
+        if self.difference is not None:
+            forecasts = undiff_ts(self.orig, forecasts, self.difference)
+
+        # 3. Add back removed trend
         if self.trend is not None:
             if self.trend in ("linear", "ets"):
                 forecasts = forecasts + trend_forecast
 
-        # Invert seasonal differencing
-        if self.season_diff is not None:
-            forecasts = invert_seasonal_diff(self.orig_d, forecasts, self.season_diff)
-
-        # Invert ordinary differencing
-        if self.difference is not None:
-            forecasts = undiff_ts(self.orig, forecasts, self.difference)
-
-        # Non-negativity
-        forecasts = np.maximum(forecasts, 0.0)
-
-        # Invert Box-Cox
+        # 4. Invert Box-Cox (before any non-negativity clipping)
         if self.box_cox:
+            lmda = getattr(self, "fitted_lamda", self.lamda)
+            if lmda is not None and lmda > 0:
+                forecasts = np.maximum(forecasts, -1.0 / lmda + 1e-6)
+            elif lmda is not None and lmda < 0:
+                forecasts = np.minimum(forecasts, -1.0 / lmda - 1e-6)
             forecasts = back_box_cox_transform(
-                y_pred=forecasts, lmda=self.lamda,
+                y_pred=forecasts, lmda=lmda,
                 shift=self.is_zero, box_cox_biasadj=self.biasadj
             )
+
+        # 5. Non-negativity (applied only on original scale for non-negative training targets)
+        if not getattr(self, "has_neg", False):
+            forecasts = np.maximum(forecasts, 0.0)
 
         return forecasts
 
@@ -664,8 +751,8 @@ class ml_forecaster:
 
             fold_metrics1, fold_metrics2 = {}, {}
             if h_split_point is not None and isinstance(h_split_point, int):
-                y_test_1, y_test_2 = y_test[:h_split_point-1], y_test[h_split_point-1:] # split true values into two parts based on h_split_point. -1 is subtracted from h_split_point to account for zero-based indexing and to ensure the split is done at the correct point in the array
-                bb_forecast_1, bb_forecast_2 = bb_forecast[:h_split_point-1], bb_forecast[h_split_point-1:]
+                y_test_1, y_test_2 = y_test[:h_split_point], y_test[h_split_point:]
+                bb_forecast_1, bb_forecast_2 = bb_forecast[:h_split_point], bb_forecast[h_split_point:]
                 for m in metrics:
                     if m.__name__ in ['MASE', 'SMAE', 'SRMSE', 'RMSSE']:
                         fold_metrics1[m.__name__] = m(y_test_1, bb_forecast_1, np.array(train[model_instance.target_col]))

@@ -503,20 +503,21 @@ def forecast_trend(model, H: int, start: int, degree: int | list = 1, breakpoint
         (trend_forecast, X_future) - Forecasted trend values and future design matrix.
     """
     TH = np.arange(start, start + H, dtype=int)
-    if degree == 1:
-        T_future = TH.reshape(-1, 1)
-    elif degree != 1 and isinstance(degree, int):
-        T_future = np.column_stack([TH**i for i in range(1, degree + 1)])
-    elif isinstance(degree, list):
-        T_future = np.column_stack([TH**i for i in degree])
-    else:
-        raise ValueError("Degree must be a positive integer or list of degrees.")
-
-    X_future = T_future
     if breakpoints is not None:
+        # Match lr_trend_model(type='piecewise') basis: linear time index + hinge terms
+        X_future = TH.reshape(-1, 1)
         for bp in breakpoints:
-            hinge = np.maximum(0, T_future - bp).reshape(-1, 1)
+            hinge = np.maximum(0, TH - bp).reshape(-1, 1)
             X_future = np.hstack([X_future, hinge])
+    else:
+        if degree == 1:
+            X_future = TH.reshape(-1, 1)
+        elif degree != 1 and isinstance(degree, int):
+            X_future = np.column_stack([TH**i for i in range(1, degree + 1)])
+        elif isinstance(degree, list):
+            X_future = np.column_stack([TH**i for i in degree])
+        else:
+            raise ValueError("Degree must be a positive integer or list of degrees.")
 
     return model.predict(X_future), X_future
 

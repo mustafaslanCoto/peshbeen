@@ -4,18 +4,27 @@
 __all__ = ['prob_forecasts', 'mv_prob_forecasts', 'multi_prob_forecasts']
 
 # %% ../nbs/modules/04_prob_forecast.ipynb #8a50b621
-# Generate conformal quantiles for future time steps
-from typing import List, Dict, Optional, Callable, Tuple, Any, Union
+# Probabilistic forecasting wrappers
+from typing import List, Dict, Optional, Callable, Tuple, Any, Union, Literal
 import numpy as np
 import pandas as pd
 from .model_selection import SplitTimeSeries
 from .helpers import _run_parallel, _cap_model_inner_threads, _prefer_threads_for_model, _resolve_n_jobs
-from scipy.stats import gaussian_kde, norm
+from .helpers import _UNSET, _normalize_coverage, _resolve_conformal_config, _apply_interval_bounds
+from .helpers import _extract_univariate_forecast, _resolve_aci_mode, _aci_step_update
+from .helpers import _exact_conformal_quantile, _build_conformal_weights, _weighted_conformal_quantile, _conformal_interval_offsets
+from .helpers import _regularize_cov_corr, _build_panel_df, _sample_kde_1d
+from scipy.stats import norm
 import copy
+
 
 class prob_forecasts:
     """
     Probabilistic forecasting wrapper for univariate point-forecasting models.
+
+    Estimates horizon-specific empirical or in-sample residuals via ``.calibrate(df)``,
+    then generates simulated forecast paths via ``.sample(df, ...)``, quantile tables via
+    ``.sample_quantiles(...)``, or sample/conformal intervals via ``.prediction_intervals(...)``.
     """
     def __init__(
         self,
@@ -29,24 +38,27 @@ class prob_forecasts:
         n_jobs: int = 1,
     ):
         """
+        Initialize a univariate probabilistic forecasting wrapper.
+
         Parameters
         ----------
-        model : fitted-model-like
-            Any model with ``.target_col``, ``.fit(df)``, and ``.forecast(H, exog)`` attributes.
+        model : object
+            Forecasting model implementing ``.target_col``, ``.fit(df)``, and ``.forecast(H, exog)``.
         H : int
-            Forecast horizon.
+            Forecast horizon (number of steps ahead to predict).
         n_calibration : int or None, default None
-            Number of calibration windows for cross-validated residual estimation. If None, in-sample residuals are used.
+            Number of rolling/expanding calibration windows used to estimate out-of-sample residuals.
+            If ``None``, in-sample residuals from fitting on the full training data are used instead.
         step_size : int, default 1
-            Step size between consecutive calibration windows.
+            Step size between consecutive calibration windows when ``n_calibration`` is set.
         random_state : int, default 42
-            Seed for internal random-number generators.
+            Seed for internal random number generators.
         n_iter : int or None, default None
-            Number of EM iterations during calibration (relevant for ms_arr).
+            Optional EM iteration cap applied during calibration (used by switching models such as ``ms_arr``).
         verbose : bool, default False
-            Print progress during calibration.
+            Whether to print calibration progress messages.
         n_jobs : int, default 1
-            Number of parallel workers for calibration folds (``-1`` uses all CPUs).
+            Number of parallel workers for calibration folds (``-1`` uses all available CPUs).
         """
         self.model = model
         self.n_calib = n_calibration
@@ -59,52 +71,52 @@ class prob_forecasts:
         self.n_jobs = n_jobs
         self._rng = np.random.default_rng(seed=random_state)
         self._random_state = random_state
+        self._conformal_config = _resolve_conformal_config()
+        self._conformal_cache: Dict[Any, Any] = {}
+        self._aci_active = False
+        self._aci_coverage: Optional[float] = None
+        self._aci_target_alpha: Optional[float] = None
+        self._aci_gamma: Optional[float] = None
+        self._aci_alpha: Optional[np.ndarray] = None
+        self._aci_history: List[np.ndarray] = []
         if hasattr(self.model, "get_name") and self.model.get_name() == "pesh":
             self.pesh = next(iter(self.model.models.values())).target_col
         else:
             self.pesh = getattr(self.model, "target_col", None)
 
     def _compute_residuals(self, df: pd.DataFrame) -> None:
-        """Run calibration-window cross-validation or in-sample residual extraction."""
-        if hasattr(self.model, "N") and hasattr(self.model, "iter"):
-            if not getattr(self.model, "is_fitted", False):
-                self.model.fit(df)
-            if self.n_iter is not None:
-                self.model.iter = self.n_iter
-
+        """Run isolated calibration CV folds (or in-sample residual extraction) and fit ``self.model`` on full ``df``."""
         if self.n_calib is not None:
             tscv = SplitTimeSeries(
                 n_splits=self.n_calib, test_size=self.H,
                 step_size=self.step_size,
             )
             splits = list(tscv.split(df))
-            is_pesh_mod = hasattr(self.model, "get_name") and self.model.get_name() == "pesh"
+            template = copy.deepcopy(self.model)
+            if hasattr(template, "N") and hasattr(template, "iter") and self.n_iter is not None:
+                template.iter = self.n_iter
 
             def _run_calib_fold(item, fold_model):
                 fold, train_idx, test_idx = item
                 train, test = df.iloc[train_idx], df.iloc[test_idx]
                 x_test = test.drop(columns=[self.pesh]) if self.pesh in test.columns else test
-                y_test = np.array(test[self.pesh]) if self.pesh in test.columns else np.array(test.iloc[:, 0])
+                y_test = np.asarray(test[self.pesh] if self.pesh in test.columns else test.iloc[:, 0], dtype=np.float64)
                 exog_t = x_test if x_test.shape[1] > 0 else None
 
                 fold_model.fit(train)
-                if is_pesh_mod:
-                    y_hat = fold_model.forecast(self.H, exog_t)[self.pesh].values
-                else:
-                    y_hat = fold_model.forecast(self.H, exog_t)
+                y_hat = _extract_univariate_forecast(fold_model, self.H, exog_t)
                 return fold, y_test, y_hat
 
             fold_items = [(fold, tr_i, te_i) for fold, (tr_i, te_i) in enumerate(splits)]
             if _resolve_n_jobs(self.n_jobs) <= 1 or len(fold_items) <= 1:
                 results = []
                 for item in fold_items:
-                    res = _run_calib_fold(item, self.model)
+                    res = _run_calib_fold(item, copy.deepcopy(template))
                     if self.verbose:
                         print(f"Calibration fold {res[0] + 1}/{self.n_calib} complete.")
                     results.append(res)
             else:
-                # Clone and cap inner threads per calibration worker to avoid contention
-                template = copy.deepcopy(self.model)
+                # Cap inner threads per calibration worker to avoid contention
                 _cap_model_inner_threads(template)
                 prefer = "threads" if _prefer_threads_for_model(template) else "processes"
                 results = _run_parallel(
@@ -122,20 +134,19 @@ class prob_forecasts:
             self.c_actuals = np.column_stack(c_actuals)    # H x n_calib
             self.c_forecasts = np.column_stack(c_forecasts)  # H x n_calib
             self.resid = self.c_actuals - self.c_forecasts
+            # Mandatory full-data refit so downstream point forecasts use all T observations
+            self.model.fit(df)
         else:
             self.model.fit(df)
             self.model.predict_in_sample()
-            self.resid = self.model.in_samp_resids
+            self.resid = np.asarray(self.model.in_samp_resids, dtype=np.float64)
 
         self.non_conform = np.abs(self.resid)
+        self._conformal_cache = {}
 
     def _require_residuals(self, df: pd.DataFrame) -> None:
         if not hasattr(self, "resid"):
             self._compute_residuals(df)
-
-    def _require_calibration(self) -> None:
-        if not hasattr(self, "q_hat"):
-            raise RuntimeError("Conformal calibration has not been run yet. Call .calibrate(df, delta) first.")
 
     def _require_sample_paths(self) -> None:
         if not hasattr(self, "sample_paths"):
@@ -144,25 +155,164 @@ class prob_forecasts:
     def calibrate(
         self,
         df: pd.DataFrame,
-        delta: Union[float, List[float]] = 0.5,
+        score: Literal["symmetric", "signed"] = "symmetric",
+        weight_scheme: Optional[Literal["exp", "linear", "window"]] = None,
+        decay: float = 0.95,
+        window_size: Optional[int] = None,
+        clip_lower: Optional[float] = None,
+        strict_inf: bool = False,
+        force: bool = False,
     ) -> "prob_forecasts":
-        self.delta = delta
-        self._require_residuals(df)
-        deltas = [delta] if isinstance(delta, (int, float)) else delta
+        """
+        Estimate forecast residuals, fit the base model on full ``df``, and store conformal defaults.
 
-        q_hat = np.empty((self.H, len(deltas)))
-        n_res = self.n_calib if self.n_calib is not None else len(self.non_conform) if self.non_conform.ndim == 1 else self.non_conform.shape[1]
+        Computes out-of-sample cross-validated residuals when ``n_calibration`` is specified
+        (using isolated fold clones followed by a full-data ``self.model.fit(df)``), or 1-step
+        in-sample residuals otherwise.
 
-        for i in range(self.H):
-            for j, d in enumerate(deltas):
-                q_which = np.clip(np.ceil(d * (n_res + 1)) / n_res, 0.0, 1.0)
-                if self.n_calib is not None:
-                    q_hat[i, j] = np.quantile(self.non_conform[i], q_which, method="higher")
-                else:
-                    q_hat[i, j] = np.quantile(self.non_conform, q_which, method="higher")
+        Note: In-sample calibration (``n_calibration=None``) broadcasts 1-step training residuals
+        across horizons ``h = 1..H`` and is best suited to short series with parsimonious
+        statistical models (AR, ARIMA, ETS, linear regression); high-capacity ML models may
+        under-cover due to in-sample overfitting.
 
-        self.q_hat = q_hat
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Training time-series DataFrame containing the target column and any exogenous features.
+        score : {"symmetric", "signed"}, default "symmetric"
+            Default conformal nonconformity score used by ``prediction_intervals(conformal=True)``:
+            ``"symmetric"`` uses ``|y - y_hat|`` (baseline SCP);
+            ``"signed"`` calibrates separate lower (``y_hat - y``) and upper (``y - y_hat``) tails
+            at ``1 - alpha/2`` each for skewed, positive, or biased forecasts.
+        weight_scheme : {"exp", "linear", "window"} or None, default None
+            Optional chronological weighting scheme for Weighted Conformal Prediction (Nex-CP;
+            Barber et al., 2023): ``"exp"`` applies ``decay ** ((n - 1) - k)``, ``"linear"``
+            applies ``k + 1``, and ``"window"`` uses only the last ``window_size`` calibration points.
+        decay : float, default 0.95
+            Exponential decay factor in ``(0, 1]`` when ``weight_scheme="exp"``.
+        window_size : int or None, default None
+            Sliding calibration window length ``>= 1`` when ``weight_scheme="window"``.
+        clip_lower : float or None, default None
+            Optional lower bound clamp (e.g. ``0.0`` for strictly non-negative targets) applied to
+            conformal prediction intervals while preserving coverage.
+        strict_inf : bool, default False
+            If ``True``, return ``+inf`` when finite-sample order statistic ``ceil(p * (n + 1)) > n``
+            (or weighted CDF falls short of ``p``); if ``False``, fall back to ``max(scores)``.
+        force : bool, default False
+            If ``True``, recompute calibration residuals even if already present.
+
+        Returns
+        -------
+        prob_forecasts
+            The calibrated wrapper instance (``self``).
+        """
+        self._conformal_config = _resolve_conformal_config(
+            score=score,
+            weight_scheme=weight_scheme,
+            decay=decay,
+            window_size=window_size,
+            clip_lower=clip_lower,
+            strict_inf=strict_inf,
+        )
+        if force or not hasattr(self, "resid"):
+            self._compute_residuals(df)
         return self
+
+    def init_aci(self, coverage: float = 0.90, gamma: float = 0.005) -> "prob_forecasts":
+        """
+        Initialize Adaptive Conformal Inference (ACI; Gibbs & Candes, 2021) for online streams.
+
+        Sets horizon-specific adaptive miscoverage rates ``alpha_{t, h} = 1 - coverage`` and
+        feedback step size ``gamma > 0``. Composes seamlessly with ``score="symmetric"`` or
+        ``"signed"`` and optional ``weight_scheme``.
+
+        Parameters
+        ----------
+        coverage : float, default 0.90
+            Target nominal coverage in ``(0, 1)`` or ``(1, 100)``.
+        gamma : float, default 0.005
+            Positive online adaptation step size (typically ``0.001``–``0.01``).
+
+        Returns
+        -------
+        prob_forecasts
+            The wrapper instance (``self``).
+        """
+        d, _ = _normalize_coverage(coverage)
+        if isinstance(gamma, bool) or not isinstance(gamma, (int, float, np.number)) or float(gamma) <= 0.0:
+            raise ValueError(f"gamma must be strictly positive, got {gamma}.")
+        target_alpha = 1.0 - d
+        self._aci_active = True
+        self._aci_coverage = d
+        self._aci_target_alpha = target_alpha
+        self._aci_gamma = float(gamma)
+        self._aci_alpha = np.full(self.H, target_alpha, dtype=np.float64)
+        self._aci_history = [self._aci_alpha.copy()]
+        return self
+
+    def update_aci(
+        self,
+        y_true: Union[float, np.ndarray],
+        lower: Union[float, np.ndarray],
+        upper: Union[float, np.ndarray],
+        horizon_idx: Optional[int] = None,
+    ) -> np.ndarray:
+        """
+        Update adaptive miscoverage levels after observing realized outcome(s).
+
+        Applies ``alpha_{t+1, h} = alpha_{t, h} + gamma * (alpha - 1{y_{t+h} not in [lower, upper]})``.
+        Pass ``horizon_idx`` (0-based) for delayed horizon-by-horizon online feedback when ``H > 1``.
+
+        Parameters
+        ----------
+        y_true : float or array-like of shape (H,)
+            Realized outcome(s).
+        lower : float or array-like of shape (H,)
+            Lower prediction interval bound(s) previously issued for ``y_true``.
+        upper : float or array-like of shape (H,)
+            Upper prediction interval bound(s) previously issued for ``y_true``.
+        horizon_idx : int or None, default None
+            Optional 0-based horizon index in ``[0, H - 1]`` for single-horizon delayed updates.
+
+        Returns
+        -------
+        np.ndarray
+            Updated effective miscoverage vector ``alpha_{t+1}`` of shape ``(H,)``.
+        """
+        if not self._aci_active or self._aci_alpha is None:
+            raise RuntimeError("ACI is not initialized. Call .init_aci(coverage=..., gamma=...) first.")
+        self._aci_alpha = _aci_step_update(
+            self._aci_alpha,
+            self._aci_target_alpha,
+            self._aci_gamma,
+            y_true,
+            lower,
+            upper,
+            self.H,
+            horizon_idx=horizon_idx,
+        )
+        self._aci_history.append(self._aci_alpha.copy())
+        return self._aci_alpha.copy()
+
+    def reset_aci(self) -> "prob_forecasts":
+        """Disable active ACI state and return to static conformal quantiles."""
+        self._aci_active = False
+        self._aci_coverage = None
+        self._aci_target_alpha = None
+        self._aci_gamma = None
+        self._aci_alpha = None
+        self._aci_history = []
+        return self
+
+    @property
+    def aci_alpha(self) -> Optional[np.ndarray]:
+        """Current horizon-wise ACI miscoverage vector ``alpha_t`` (or ``None`` if inactive)."""
+        return None if self._aci_alpha is None else self._aci_alpha.copy()
+
+    @property
+    def aci_history(self) -> List[np.ndarray]:
+        """Chronological history of ACI miscoverage vectors ``[alpha_0, alpha_1, ...]``."""
+        return [a.copy() for a in self._aci_history]
 
     def sample(
         self,
@@ -173,23 +323,35 @@ class prob_forecasts:
         non_negative: bool = True,
     ) -> "prob_forecasts":
         """
-        Draw sample paths from the predictive distribution.
+        Fit the base model on ``df`` and draw simulated future sample paths.
 
         Parameters
         ----------
         df : pd.DataFrame
-            Training data.
+            Training time-series DataFrame.
         n_samples : int, default 1000
-            Number of simulated trajectories.
+            Number of Monte Carlo forecast trajectories to generate.
         method : {"empirical", "kde", "gaussian", "mvn", "copula"}, default "empirical"
-            - "empirical": Independent empirical residual resampling per horizon.
-            - "kde": Kernel Density Estimation smoothed sampling.
-            - "gaussian" or "mvn": Gaussian error sampling. If n_calibration is provided, samples from a multivariate normal fitted to cross-horizon residual covariance; if n_calibration is None, samples from a normal distribution using training residual variance.
-            - "copula": Gaussian Copula coupling cross-horizon correlation with empirical marginals.
-        future_exog : pd.DataFrame, optional
-            Future exogenous features.
+            Error simulation scheme:
+            ``"empirical"`` resamples residuals independently per horizon;
+            ``"kde"`` samples from a 1D kernel density estimate per horizon;
+            ``"gaussian"`` or ``"mvn"`` samples from a cross-horizon multivariate normal when
+            ``n_calibration`` is set (or scalar-variance normal when ``n_calibration`` is ``None``);
+            ``"copula"`` couples cross-horizon Gaussian dependence with empirical residual marginals.
+        future_exog : pd.DataFrame or None, default None
+            Future exogenous feature values covering the ``H``-step forecast horizon.
         non_negative : bool, default True
-            Enforce non-negative sample paths.
+            Clip generated trajectories at ``0.0`` (and replace non-finite draws with ``0.0``).
+
+        Returns
+        -------
+        prob_forecasts
+            A copy of the wrapper populated with ``sample_paths``, ``point_forecast``, and ``sample_paths_df``.
+
+        Raises
+        ------
+        ValueError
+            If ``method`` is not one of the supported sampling schemes.
         """
         valid_methods = {"empirical", "kde", "gaussian", "mvn", "copula"}
         if method == "correlated":
@@ -197,13 +359,13 @@ class prob_forecasts:
         if method not in valid_methods:
             raise ValueError(f"method='{method}' is not recognised. Choose from: {valid_methods}")
 
+        fresh_calib = not hasattr(self, "resid")
         self._require_residuals(df)
         self._rng = np.random.default_rng(seed=self._random_state)
 
-        self.model.fit(df)
-        y_hat = self.model.forecast(self.H, future_exog) if future_exog is not None else self.model.forecast(self.H)
-        if isinstance(y_hat, pd.Series):
-            y_hat = y_hat.values
+        if not fresh_calib:
+            self.model.fit(df)
+        y_hat = _extract_univariate_forecast(self.model, self.H, future_exog)
 
         if method == "empirical":
             if self.n_calib is not None:
@@ -220,29 +382,11 @@ class prob_forecasts:
         elif method == "kde":
             if self.n_calib is not None:
                 draws = np.column_stack([
-                    gaussian_kde(self.resid[h]).resample(size=n_samples, seed=self._random_state)[0]
+                    _sample_kde_1d(self.resid[h], n_samples, self._rng)
                     for h in range(self.H)
                 ])
             else:
-                draws = np.column_stack([
-                    gaussian_kde(self.resid).resample(size=n_samples, seed=self._random_state)[0]
-                    for _ in range(self.H)
-                ])
-
-        # elif method in {"gaussian", "mvn"}:
-        #     if self.n_calib is not None:
-        #         cov_mat = np.cov(self.resid, rowvar=True)
-        #         cov_sym = 0.5 * (cov_mat + cov_mat.T)
-        #         eigvals, eigvecs = np.linalg.eigh(cov_sym)
-        #         cov_psd = eigvecs @ np.diag(np.maximum(eigvals, 1e-8)) @ eigvecs.T
-        #         self.sigma = cov_psd
-        #         draws = self._rng.multivariate_normal(np.zeros(self.H), self.sigma, size=n_samples)
-        #     else:
-        #         var_resid = np.var(self.resid)
-        #         std_resid = np.sqrt(max(float(var_resid), 1e-8))
-        #         self.sigma = std_resid ** 2
-        #         draws = self._rng.normal(loc=0.0, scale=std_resid, size=(n_samples, self.H))
-
+                draws = _sample_kde_1d(self.resid, (n_samples, self.H), self._rng)
 
         elif method in {"gaussian", "mvn"}:
             if self.n_calib is not None:
@@ -288,7 +432,12 @@ class prob_forecasts:
                 for h in range(self.H):
                     draws[:, h] = np.quantile(self.resid, U[:, h])
 
-        new_instance = copy.deepcopy(self)
+        new_instance = copy.copy(self)
+        new_instance._conformal_config = dict(self._conformal_config)
+        new_instance._conformal_cache = {}
+        if self._aci_alpha is not None:
+            new_instance._aci_alpha = self._aci_alpha.copy()
+            new_instance._aci_history = [a.copy() for a in self._aci_history]
         trajectories = draws + y_hat[None, :]
 
         if non_negative:
@@ -307,11 +456,30 @@ class prob_forecasts:
         self,
         quantiles: Union[float, List[float]] = [0.05, 0.5, 0.95],
     ) -> pd.DataFrame:
+        """
+        Compute forecast quantiles across the simulated sample paths.
+
+        Parameters
+        ----------
+        quantiles : float or list of float, default [0.05, 0.5, 0.95]
+            Quantile level(s) in ``[0, 1]`` to evaluate at each forecast step.
+
+        Returns
+        -------
+        pd.DataFrame
+            DataFrame indexed by ``h_1``..``h_H`` with ``point_forecast`` and ``q_<val>`` columns.
+
+        Raises
+        ------
+        RuntimeError
+            If ``.sample(...)`` has not been called yet.
+        """
         self._require_sample_paths()
         q_list = [quantiles] if isinstance(quantiles, (int, float)) else quantiles
         cols = {"point_forecast": self.point_forecast}
-        for q in q_list:
-            cols[f"q_{q:.2f}"] = np.quantile(self.sample_paths, q, axis=0)
+        qs = np.quantile(self.sample_paths, q_list, axis=0)
+        for q, q_vals in zip(q_list, qs):
+            cols[f"q_{q:.2f}"] = q_vals
         return pd.DataFrame(cols, index=[f"h_{i + 1}" for i in range(self.H)])
 
     def prediction_intervals(
@@ -319,41 +487,120 @@ class prob_forecasts:
         coverage: Union[float, List[float]] = 0.90,
         conformal: bool = False,
         future_exog: Optional[pd.DataFrame] = None,
+        score: Optional[Literal["symmetric", "signed"]] = None,
+        weight_scheme: Any = _UNSET,
+        decay: Optional[float] = None,
+        window_size: Any = _UNSET,
+        clip_lower: Any = _UNSET,
+        strict_inf: Optional[bool] = None,
+        df: Optional[pd.DataFrame] = None,
+        use_aci: Optional[bool] = None,
+        point_forecast: Optional[Union[float, np.ndarray, pd.Series]] = None,
     ) -> pd.DataFrame:
-        cov_list = [coverage] if isinstance(coverage, (int, float)) else coverage
+        """
+        Compute horizon-wise prediction intervals from sample paths or conformal quantiles.
+
+        Parameters
+        ----------
+        coverage : float or list of float, default 0.90
+            Desired nominal coverage level(s) as fractions in ``(0, 1)`` or percentages in ``(1, 100)``.
+        conformal : bool, default False
+            If ``False``, compute equal-tailed intervals from simulated ``sample_paths``.
+            If ``True``, compute distribution-free conformal intervals from calibrated residuals.
+        future_exog : pd.DataFrame or None, default None
+            Future exogenous features used when ``conformal=True`` to produce point forecasts.
+        score : {"symmetric", "signed"} or None, default None
+            Conformal score type. Inherits the default configured in ``.calibrate(...)`` when ``None``.
+        weight_scheme : {"exp", "linear", "window", None}, optional
+            Chronological weighting scheme for Weighted Conformal Prediction (Nex-CP). Inherits
+            ``.calibrate(...)`` setting when omitted; pass ``None`` explicitly to disable weighting.
+        decay : float or None, default None
+            Exponential decay factor in ``(0, 1]`` for ``weight_scheme="exp"``.
+        window_size : int or None, optional
+            Sliding window size ``>= 1`` for ``weight_scheme="window"``.
+        clip_lower : float or None, optional
+            Optional lower bound clamp (e.g. ``0.0`` for non-negative targets). Inherits
+            ``.calibrate(...)`` setting when omitted; pass ``None`` explicitly to disable clipping.
+        strict_inf : bool or None, default None
+            Whether out-of-range finite-sample quantiles return ``+inf`` instead of ``max(scores)``.
+        df : pd.DataFrame or None, default None
+            Optional training DataFrame to auto-calibrate if calibration residuals are not yet computed.
+        use_aci : bool or None, default None
+            Whether to use active ACI adaptive miscoverage levels (from ``.init_aci(...)``).
+            When ``None`` (default), automatically uses ACI if active and a single matching
+            ``coverage`` is requested. Set ``False`` to force static conformal quantiles.
+        point_forecast : float, array-like, or None, default None
+            Optional precomputed point forecast vector of length ``H`` (useful in online ACI loops).
+
+        Returns
+        -------
+        pd.DataFrame
+            DataFrame indexed by ``h_1``..``h_H`` with ``point_forecast``, ``lower_<pct>``, and ``upper_<pct>`` columns.
+
+        Raises
+        ------
+        RuntimeError
+            If required calibration residuals (when ``conformal=True``) or ``sample_paths`` (when ``conformal=False``) are missing.
+        """
+        cov_list = [coverage] if isinstance(coverage, (int, float)) else list(coverage)
 
         if conformal:
-            if not hasattr(self, "point_forecast"):
-                y_hat = np.array(self.model.forecast(self.H, future_exog) if future_exog is not None else self.model.forecast(self.H))
-                if isinstance(y_hat, pd.Series):
-                    y_hat = y_hat.values
+            if df is not None:
+                self._require_residuals(df)
+            if not hasattr(self, "resid"):
+                raise RuntimeError("No calibration residuals available. Call .calibrate(df) or .sample(df, ...) first.")
+
+            cfg = _resolve_conformal_config(
+                self._conformal_config,
+                score=score,
+                weight_scheme=weight_scheme,
+                decay=decay,
+                window_size=window_size,
+                clip_lower=clip_lower,
+                strict_inf=strict_inf,
+            )
+            is_aci = _resolve_aci_mode(self._aci_active, self._aci_coverage, cov_list, use_aci)
+
+            if point_forecast is not None:
+                y_hat = np.asarray(point_forecast, dtype=np.float64).ravel()
+                if y_hat.size != self.H:
+                    raise ValueError(f"point_forecast must have length {self.H}, got {y_hat.size}.")
+            elif future_exog is None and hasattr(self, "point_forecast"):
+                y_hat = np.asarray(self.point_forecast, dtype=np.float64).ravel()
             else:
-                y_hat = self.point_forecast
+                y_hat = _extract_univariate_forecast(self.model, self.H, future_exog)
 
             result_cols = {"point_forecast": y_hat}
-            n_res = self.n_calib if self.n_calib is not None else len(self.non_conform) if self.non_conform.ndim == 1 else self.non_conform.shape[1]
-
+            offsets: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
             for cov in cov_list:
-                cov_pct = int(cov * 100) if cov <= 1.0 else int(cov)
-                d = cov if cov <= 1.0 else cov / 100.0
-                q_which = np.clip(np.ceil(d * (n_res + 1)) / n_res, 0.0, 1.0)
-                if self.n_calib is not None:
-                    q_hat = np.array([np.quantile(self.non_conform[h], q_which, method="higher") for h in range(self.H)])
-                else:
-                    q_val = np.quantile(self.non_conform, q_which, method="higher")
-                    q_hat = np.repeat(q_val, self.H)
+                d, cov_pct = _normalize_coverage(cov)
+                alpha_vec = self._aci_alpha if is_aci else np.full(self.H, 1.0 - d, dtype=np.float64)
+                q_lo, q_hi = _conformal_interval_offsets(
+                    self.resid,
+                    self.H,
+                    self.n_calib,
+                    alpha_vec,
+                    score=cfg["score"],
+                    weight_scheme=cfg["weight_scheme"],
+                    decay=cfg["decay"],
+                    window_size=cfg["window_size"],
+                    strict_inf=cfg["strict_inf"],
+                    is_aci=is_aci,
+                    cache=self._conformal_cache,
+                )
+                lower, upper = _apply_interval_bounds(y_hat, q_lo, q_hi, clip_lower=cfg["clip_lower"])
+                result_cols[f"lower_{cov_pct}"] = lower
+                result_cols[f"upper_{cov_pct}"] = upper
+                offsets[cov_pct] = (q_lo, q_hi)
 
-                result_cols[f"lower_{cov_pct}"] = y_hat - q_hat
-                result_cols[f"upper_{cov_pct}"] = y_hat + q_hat
-
+            self.conformal_offsets_ = offsets
             return pd.DataFrame(result_cols, index=[f"h_{i + 1}" for i in range(self.H)])
 
         else:
             self._require_sample_paths()
             result_cols = {"point_forecast": self.point_forecast}
             for cov in cov_list:
-                cov_pct = int(cov * 100) if cov <= 1.0 else int(cov)
-                d = cov if cov <= 1.0 else cov / 100.0
+                d, cov_pct = _normalize_coverage(cov)
                 alpha = 1.0 - d
                 lower_q = alpha / 2.0
                 upper_q = 1.0 - (alpha / 2.0)
@@ -363,13 +610,20 @@ class prob_forecasts:
             return pd.DataFrame(result_cols, index=[f"h_{i + 1}" for i in range(self.H)])
 
     def copy(self):
+        """Return a deep copy of this probabilistic forecaster."""
         return copy.deepcopy(self)
 
 
 # %% ../nbs/modules/04_prob_forecast.ipynb #188c2530
 class mv_prob_forecasts:
     """
-    Probabilistic forecasting wrapper for multivariate point-forecasting models (e.g. VAR, MS-VAR, ml_multi_output_forecaster).
+    Probabilistic forecasting wrapper for wide-format multivariate point-forecasting models.
+
+    Supports models with ``target_cols`` such as ``var``, ``ms_var``, and
+    ``ml_multi_output_forecaster``. Estimates cross-series (and, when calibrated,
+    cross-horizon) error covariance via ``.calibrate(df)``, then generates joint
+    forecast trajectories via ``.sample(df, ...)``, quantiles via
+    ``.sample_quantiles(...)``, and intervals via ``.prediction_intervals(...)``.
     """
     def __init__(
         self,
@@ -382,6 +636,29 @@ class mv_prob_forecasts:
         verbose: bool = False,
         n_jobs: int = 1,
     ):
+        """
+        Initialize a multivariate probabilistic forecasting wrapper.
+
+        Parameters
+        ----------
+        model : object
+            Multivariate model implementing ``.target_cols``, ``.fit(df)``, and ``.forecast(H, exog)``.
+        H : int
+            Forecast horizon (number of steps ahead to predict).
+        n_calibration : int or None, default None
+            Number of rolling/expanding calibration windows for cross-validated residual and covariance estimation.
+            If ``None``, in-sample residuals from fitting on the full training data are used.
+        step_size : int, default 1
+            Step size between consecutive calibration windows when ``n_calibration`` is set.
+        random_state : int, default 42
+            Seed for internal random number generators.
+        n_iter : int or None, default None
+            Optional EM iteration cap applied during calibration (used by switching models such as ``ms_var``).
+        verbose : bool, default False
+            Whether to print calibration progress messages.
+        n_jobs : int, default 1
+            Number of parallel workers for calibration folds (``-1`` uses all available CPUs).
+        """
         self.model = model
         self.H = H
         self.n_calib = n_calibration
@@ -395,17 +672,19 @@ class mv_prob_forecasts:
         self._rng = np.random.default_rng(seed=random_state)
         self.series_ids = list(model.target_cols)
         self.id_col = "target"
+        self._conformal_config = _resolve_conformal_config()
+        self._conformal_cache: Dict[Any, Any] = {}
+        self._aci_active = False
+        self._aci_coverage: Optional[float] = None
+        self._aci_target_alpha: Optional[float] = None
+        self._aci_gamma: Optional[float] = None
+        self._aci_alpha: Optional[Dict[str, np.ndarray]] = None
+        self._aci_history: Dict[str, List[np.ndarray]] = {}
 
     def _compute_residuals(self, df: pd.DataFrame) -> None:
         dfc = df.copy()
         series_ids = self.series_ids
         N = len(series_ids)
-
-        if hasattr(self.model, "N") and hasattr(self.model, "iter"):
-            if not getattr(self.model, "is_fitted", False):
-                self.model.fit(dfc)
-            if self.n_iter is not None:
-                self.model.iter = self.n_iter
 
         if self.n_calib is not None:
             tscv = SplitTimeSeries(
@@ -414,6 +693,9 @@ class mv_prob_forecasts:
             )
             splits = list(tscv.split(dfc))
             fold_residuals = {s: [] for s in series_ids}
+            template = copy.deepcopy(self.model)
+            if hasattr(template, "N") and hasattr(template, "iter") and self.n_iter is not None:
+                template.iter = self.n_iter
 
             def _run_mv_calib_fold(item, fold_model):
                 fold, train_idx, test_idx = item
@@ -425,8 +707,8 @@ class mv_prob_forecasts:
                 fc_dict = fold_model.forecast(self.H, exog=exog_t)
                 res_s = {}
                 for s in series_ids:
-                    y_true_s = test[s].values
-                    y_pred_s = fc_dict[s][:len(y_true_s)]
+                    y_true_s = test[s].to_numpy(dtype=np.float64)
+                    y_pred_s = np.asarray(fc_dict[s], dtype=np.float64)[:len(y_true_s)]
                     res_s[s] = y_true_s - y_pred_s
                 return fold, res_s
 
@@ -434,12 +716,11 @@ class mv_prob_forecasts:
             if _resolve_n_jobs(self.n_jobs) <= 1 or len(fold_items) <= 1:
                 results = []
                 for item in fold_items:
-                    res = _run_mv_calib_fold(item, self.model)
+                    res = _run_mv_calib_fold(item, copy.deepcopy(template))
                     if self.verbose:
                         print(f"Calibration fold {res[0] + 1}/{self.n_calib} complete.")
                     results.append(res)
             else:
-                template = copy.deepcopy(self.model)
                 _cap_model_inner_threads(template)
                 prefer = "threads" if _prefer_threads_for_model(template) else "processes"
                 results = _run_parallel(
@@ -461,10 +742,12 @@ class mv_prob_forecasts:
             # Vectorized construction: (n_calib, H * N) capturing both cross-series and cross-horizon error covariance
             stacked_resids = np.stack([self.resid[s] for s in series_ids], axis=-1)  # (H, n_calib, N)
             self.joint_error_matrix = stacked_resids.transpose(1, 0, 2).reshape(self.n_calib, self.H * N)
+            # Mandatory full-data refit so downstream point forecasts use all T observations
+            self.model.fit(dfc)
         else:
             self.model.fit(dfc)
             self.model.predict_in_sample()
-            self.resid = self.model.in_samp_resids
+            self.resid = {s: np.asarray(self.model.in_samp_resids[s], dtype=np.float64) for s in series_ids}
             self.non_conform = {s: np.abs(self.resid[s]) for s in series_ids}
 
             min_len = min(len(self.resid[s]) for s in series_ids)
@@ -472,22 +755,8 @@ class mv_prob_forecasts:
             self.joint_error_matrix = np.column_stack(E_cols)
 
         # Regularized Covariance & Correlation
-        cov_raw = np.cov(self.joint_error_matrix, rowvar=False)
-        if cov_raw.ndim == 0:
-            cov_raw = np.array([[float(cov_raw)]])
-
-        cov_sym = 0.5 * (cov_raw + cov_raw.T)
-        eigvals, eigvecs = np.linalg.eigh(cov_sym)
-        eigvals_clipped = np.maximum(eigvals, 1e-8)
-        cov_psd = eigvecs @ np.diag(eigvals_clipped) @ eigvecs.T
-        self.cov_matrix_ = cov_psd
-
-        stds = np.sqrt(np.diag(cov_psd))
-        stds[stds == 0] = 1e-8
-        corr_mat = cov_psd / np.outer(stds, stds)
-        corr_mat = np.clip(corr_mat, -1.0, 1.0)
-        np.fill_diagonal(corr_mat, 1.0)
-        self.corr_matrix_ = corr_mat
+        self._conformal_cache = {}
+        self.cov_matrix_, self.corr_matrix_ = _regularize_cov_corr(self.joint_error_matrix)
 
         if self.corr_matrix_.shape[0] == len(series_ids):
             self.cov_df = pd.DataFrame(self.cov_matrix_, index=series_ids, columns=series_ids)
@@ -504,26 +773,139 @@ class mv_prob_forecasts:
     def calibrate(
         self,
         df: pd.DataFrame,
-        delta: Union[float, List[float]] = 0.5,
+        score: Literal["symmetric", "signed"] = "symmetric",
+        weight_scheme: Optional[Literal["exp", "linear", "window"]] = None,
+        decay: float = 0.95,
+        window_size: Optional[int] = None,
+        clip_lower: Optional[float] = None,
+        strict_inf: bool = False,
+        force: bool = False,
     ) -> "mv_prob_forecasts":
-        self.delta = delta
-        self._require_residuals(df)
-        deltas = [delta] if isinstance(delta, (int, float)) else delta
+        """
+        Estimate per-series residuals, fit the base model on full ``df``, compute joint error covariance,
+        and store conformal prediction defaults.
 
-        self.q_hat = {}
-        for s in self.series_ids:
-            q_s = np.empty((self.H, len(deltas)))
-            n_res = self.n_calib if self.n_calib is not None else len(self.non_conform[s])
-            for i in range(self.H):
-                for j, d in enumerate(deltas):
-                    q_which = np.clip(np.ceil(d * (n_res + 1)) / n_res, 0.0, 1.0)
-                    if self.n_calib is not None:
-                        q_s[i, j] = np.quantile(self.non_conform[s][i], q_which, method="higher")
-                    else:
-                        q_s[i, j] = np.quantile(self.non_conform[s], q_which, method="higher")
-            self.q_hat[s] = q_s
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Wide-format training DataFrame containing all ``model.target_cols`` and any exogenous columns.
+        score : {"symmetric", "signed"}, default "symmetric"
+            Default conformal nonconformity score (``"symmetric"`` baseline SCP or two-sided ``"signed"``).
+        weight_scheme : {"exp", "linear", "window"} or None, default None
+            Optional chronological weighting scheme for Weighted Conformal Prediction (Nex-CP).
+        decay : float, default 0.95
+            Exponential decay factor in ``(0, 1]`` when ``weight_scheme="exp"``.
+        window_size : int or None, default None
+            Sliding calibration window length ``>= 1`` when ``weight_scheme="window"``.
+        clip_lower : float or None, default None
+            Optional lower bound clamp applied to conformal intervals across target series.
+        strict_inf : bool, default False
+            If ``True``, return ``+inf`` when finite-sample conformal quantiles exceed available mass.
+        force : bool, default False
+            If ``True``, recompute calibration residuals even if already present.
 
+        Returns
+        -------
+        mv_prob_forecasts
+            The calibrated wrapper instance (``self``).
+        """
+        self._conformal_config = _resolve_conformal_config(
+            score=score,
+            weight_scheme=weight_scheme,
+            decay=decay,
+            window_size=window_size,
+            clip_lower=clip_lower,
+            strict_inf=strict_inf,
+        )
+        if force or not hasattr(self, "cov_matrix_"):
+            self._compute_residuals(df)
         return self
+
+    def init_aci(self, coverage: float = 0.90, gamma: float = 0.005) -> "mv_prob_forecasts":
+        """
+        Initialize per-series Adaptive Conformal Inference (ACI) state for online forecasting streams.
+
+        Parameters
+        ----------
+        coverage : float, default 0.90
+            Target nominal coverage in ``(0, 1)`` or ``(1, 100)``.
+        gamma : float, default 0.005
+            Positive online feedback step size.
+
+        Returns
+        -------
+        mv_prob_forecasts
+            The wrapper instance (``self``).
+        """
+        d, _ = _normalize_coverage(coverage)
+        if isinstance(gamma, bool) or not isinstance(gamma, (int, float, np.number)) or float(gamma) <= 0.0:
+            raise ValueError(f"gamma must be strictly positive, got {gamma}.")
+        target_alpha = 1.0 - d
+        self._aci_active = True
+        self._aci_coverage = d
+        self._aci_target_alpha = target_alpha
+        self._aci_gamma = float(gamma)
+        self._aci_alpha = {s: np.full(self.H, target_alpha, dtype=np.float64) for s in self.series_ids}
+        self._aci_history = {s: [self._aci_alpha[s].copy()] for s in self.series_ids}
+        return self
+
+    def update_aci(
+        self,
+        y_true: Union[Dict[str, Union[float, np.ndarray]], float, np.ndarray],
+        lower: Union[Dict[str, Union[float, np.ndarray]], float, np.ndarray],
+        upper: Union[Dict[str, Union[float, np.ndarray]], float, np.ndarray],
+        series: Optional[str] = None,
+        horizon_idx: Optional[int] = None,
+    ) -> Union[np.ndarray, Dict[str, np.ndarray]]:
+        """
+        Update per-series adaptive miscoverage levels after observing realized outcomes.
+
+        Pass dicts keyed by series name (updating all provided series) or pass ``series=<name>``
+        with scalar/array inputs for a single series.
+        """
+        if not self._aci_active or self._aci_alpha is None:
+            raise RuntimeError("ACI is not initialized. Call .init_aci(coverage=..., gamma=...) first.")
+        if series is not None:
+            if series not in self._aci_alpha:
+                raise ValueError(f"Series '{series}' not found in initialized ACI state.")
+            self._aci_alpha[series] = _aci_step_update(
+                self._aci_alpha[series], self._aci_target_alpha, self._aci_gamma,
+                y_true, lower, upper, self.H, horizon_idx=horizon_idx,
+            )
+            self._aci_history[series].append(self._aci_alpha[series].copy())
+            return self._aci_alpha[series].copy()
+
+        if not (isinstance(y_true, dict) and isinstance(lower, dict) and isinstance(upper, dict)):
+            raise TypeError("Pass dicts keyed by series name for y_true, lower, and upper, or specify series=...")
+        for s, y_s in y_true.items():
+            if s not in self._aci_alpha:
+                raise ValueError(f"Series '{s}' not found in initialized ACI state.")
+            self._aci_alpha[s] = _aci_step_update(
+                self._aci_alpha[s], self._aci_target_alpha, self._aci_gamma,
+                y_s, lower[s], upper[s], self.H, horizon_idx=horizon_idx,
+            )
+            self._aci_history[s].append(self._aci_alpha[s].copy())
+        return {s: a.copy() for s, a in self._aci_alpha.items()}
+
+    def reset_aci(self) -> "mv_prob_forecasts":
+        """Disable active ACI state and return to static conformal quantiles."""
+        self._aci_active = False
+        self._aci_coverage = None
+        self._aci_target_alpha = None
+        self._aci_gamma = None
+        self._aci_alpha = None
+        self._aci_history = {}
+        return self
+
+    @property
+    def aci_alpha(self) -> Optional[Dict[str, np.ndarray]]:
+        """Current per-series ACI miscoverage vectors (or ``None`` if inactive)."""
+        return None if self._aci_alpha is None else {s: a.copy() for s, a in self._aci_alpha.items()}
+
+    @property
+    def aci_history(self) -> Dict[str, List[np.ndarray]]:
+        """Chronological per-series history of ACI miscoverage vectors."""
+        return {s: [a.copy() for a in hist] for s, hist in self._aci_history.items()}
 
     def sample(
         self,
@@ -536,35 +918,40 @@ class mv_prob_forecasts:
         non_negative: bool = True,
     ) -> "mv_prob_forecasts":
         """
-        Draw sample paths from the predictive distribution across all target variables.
+        Fit the base multivariate model on ``df`` and draw joint simulated future sample paths.
 
         Parameters
         ----------
         df : pd.DataFrame
-            Training data.
+            Wide-format training DataFrame.
         n_samples : int, default 1000
-            Number of simulated trajectories.
+            Number of Monte Carlo forecast trajectories to generate.
         method : {"mvn", "student_t", "copula", "empirical", "kde", "ind_empirical", "ind_kde"}, default "empirical"
-            - "mvn" (or "gaussian"): Multivariate Normal on cross-series residual covariance.
-            - "student_t": Multivariate Student-t on cross-series residual covariance.
-            - "copula": Gaussian Copula coupling cross-series correlation with empirical marginals.
-            - "empirical": Joint empirical residual resampling across series (preserves cross-series covariance).
-            - "kde": Multivariate Kernel Density Estimation smoothed sampling preserving cross-series covariance.
-            - "ind_empirical" (or "ind_emp"): Independent empirical residual resampling per series and horizon.
-            - "ind_kde": Independent 1D Kernel Density Estimation smoothed sampling per series and horizon.
-        future_exog : pd.DataFrame, optional
-            Future exogenous features.
-        target_series : str or list of str, optional
-            Specify which target variable(s) to return sample paths for. If None, returns all target variables.
+            Joint or marginal simulation scheme:
+            ``"empirical"`` resamples joint error vectors across series;
+            ``"kde"`` samples from a multivariate KDE centered on joint residual vectors;
+            ``"mvn"`` (or ``"gaussian"``) draws from the regularized Gaussian covariance;
+            ``"student_t"`` draws heavy-tailed multivariate Student-t innovations;
+            ``"copula"`` couples Gaussian rank dependence with per-series empirical marginals;
+            ``"ind_empirical"`` and ``"ind_kde"`` sample each series/horizon independently.
+        future_exog : pd.DataFrame or None, default None
+            Future exogenous feature values covering the ``H``-step forecast horizon.
+        target_series : str, list of str, or None, default None
+            Subset of target series names to retain in outputs. If ``None``, returns all target variables.
         df_t_deg : float, default 5.0
-            Degrees of freedom for the Student-t distribution (only used if method="student_t").
+            Degrees of freedom for ``method="student_t"``.
         non_negative : bool, default True
-            Enforce non-negative sample paths.
+            Clip generated trajectories at ``0.0`` (and replace non-finite draws with ``0.0``).
 
         Returns
         -------
         mv_prob_forecasts
-            A new instance of mv_prob_forecasts containing the simulated sample paths and point forecasts.
+            A deep copy populated with ``sample_paths``, ``point_forecast``, ``sample_paths_df``, and ``sample_paths_panel_df``.
+
+        Raises
+        ------
+        ValueError
+            If ``method`` is not recognized or ``target_series`` contains an unknown series name.
         """
         valid_methods = {"mvn", "student_t", "copula", "empirical", "kde", "ind_empirical", "ind_kde"}
         if method == "gaussian":
@@ -576,12 +963,14 @@ class mv_prob_forecasts:
         if method not in valid_methods:
             raise ValueError(f"method='{method}' is not recognised. Choose from: {valid_methods}")
 
+        fresh_calib = not hasattr(self, "cov_matrix_")
         self._require_residuals(df)
         rng = np.random.default_rng(seed=self.random_state)
         series_ids = self.series_ids
         N = len(series_ids)
 
-        self.model.fit(df)
+        if not fresh_calib:
+            self.model.fit(df)
         fc_dict = self.model.forecast(H=self.H, exog=future_exog)
 
         cov_psd = self.cov_matrix_
@@ -680,26 +1069,19 @@ class mv_prob_forecasts:
             for j, s in enumerate(series_ids):
                 if self.n_calib is not None:
                     for h in range(self.H):
-                        try:
-                            kde_h = gaussian_kde(self.resid[s][h])
-                            innovations[:, h, j] = kde_h.resample(size=n_samples, seed=rng.integers(0, 1_000_000))[0]
-                        except Exception:
-                            innovations[:, h, j] = rng.choice(self.resid[s][h], size=n_samples, replace=True)
+                        innovations[:, h, j] = _sample_kde_1d(self.resid[s][h], n_samples, rng)
                 else:
-                    try:
-                        kde_s = gaussian_kde(self.resid[s])
-                        for h in range(self.H):
-                            innovations[:, h, j] = kde_s.resample(size=n_samples, seed=rng.integers(0, 1_000_000))[0]
-                    except Exception:
-                        for h in range(self.H):
-                            innovations[:, h, j] = rng.choice(self.resid[s], size=n_samples, replace=True)
+                    innovations[:, :, j] = _sample_kde_1d(self.resid[s], (n_samples, self.H), rng)
 
-        new_instance = copy.deepcopy(self)
+        new_instance = copy.copy(self)
+        new_instance._conformal_config = dict(self._conformal_config)
+        new_instance._conformal_cache = {}
+        if self._aci_alpha is not None:
+            new_instance._aci_alpha = {s: a.copy() for s, a in self._aci_alpha.items()}
+            new_instance._aci_history = {s: [a.copy() for a in h] for s, h in self._aci_history.items()}
         new_instance.sample_paths = {}
         new_instance.point_forecast = {}
         new_instance.sample_paths_df = {}
-
-        panel_rows = []
 
         for j, s in enumerate(series_ids):
             y_hat_s = fc_dict[s]
@@ -726,19 +1108,25 @@ class mv_prob_forecasts:
             new_instance.point_forecast = {s: new_instance.point_forecast[s] for s in target_list}
             new_instance.sample_paths_df = {s: new_instance.sample_paths_df[s] for s in target_list}
 
-        for s, traj in new_instance.sample_paths.items():
-            for m in range(n_samples):
-                for h in range(self.H):
-                    panel_rows.append({
-                        "sample_id": m,
-                        "horizon": h + 1,
-                        self.id_col: s,
-                        "point_forecast": new_instance.point_forecast[s][h],
-                        "sample_path": traj[m, h]
-                    })
-        new_instance.sample_paths_panel_df = pd.DataFrame(panel_rows)
+        new_instance._sample_paths_panel_df = None
 
         return new_instance
+
+    @property
+    def sample_paths_panel_df(self) -> pd.DataFrame:
+        """Long-format DataFrame of simulated sample paths (built lazily and cached on first access)."""
+        if not hasattr(self, "sample_paths"):
+            raise RuntimeError("No sample paths available. Call .sample(df, ...) first.")
+        if getattr(self, "_sample_paths_panel_df", None) is None:
+            n_samples = next(iter(self.sample_paths.values())).shape[0] if self.sample_paths else 0
+            self._sample_paths_panel_df = _build_panel_df(
+                self.sample_paths,
+                self.point_forecast,
+                self.id_col,
+                n_samples,
+                self.H,
+            )
+        return self._sample_paths_panel_df
 
     def sample_quantiles(
         self,
@@ -746,7 +1134,24 @@ class mv_prob_forecasts:
         target_series: Optional[Union[str, List[str]]] = None,
     ) -> Dict[str, pd.DataFrame]:
         """
-        Compute quantiles from simulated sample paths across all or requested target variables.
+        Compute forecast quantiles per target variable from simulated sample paths.
+
+        Parameters
+        ----------
+        quantiles : float or list of float, default [0.05, 0.5, 0.95]
+            Quantile level(s) in ``[0, 1]`` to evaluate at each forecast step.
+        target_series : str, list of str, or None, default None
+            Subset of target variable names to compute quantiles for. If ``None``, computes for all available series.
+
+        Returns
+        -------
+        Dict[str, pd.DataFrame]
+            Mapping from target name to a DataFrame indexed by ``h_1``..``h_H`` with ``point_forecast`` and ``q_<val>`` columns.
+
+        Raises
+        ------
+        RuntimeError
+            If ``.sample(...)`` has not been called yet.
         """
         if not hasattr(self, "sample_paths"):
             raise RuntimeError("No sample paths available. Call .sample(df, ...) first.")
@@ -762,8 +1167,9 @@ class mv_prob_forecasts:
             paths = self.sample_paths[s]
             y_hat = self.point_forecast[s]
             cols = {"point_forecast": y_hat}
-            for q in q_list:
-                cols[f"q_{q:.2f}"] = np.quantile(paths, q, axis=0)
+            qs = np.quantile(paths, q_list, axis=0)
+            for q, q_vals in zip(q_list, qs):
+                cols[f"q_{q:.2f}"] = q_vals
             results[s] = pd.DataFrame(cols, index=[f"h_{i + 1}" for i in range(self.H)])
 
         return results
@@ -774,67 +1180,140 @@ class mv_prob_forecasts:
         conformal: bool = False,
         target_series: Optional[Union[str, List[str]]] = None,
         future_exog: Optional[pd.DataFrame] = None,
+        score: Optional[Literal["symmetric", "signed"]] = None,
+        weight_scheme: Any = _UNSET,
+        decay: Optional[float] = None,
+        window_size: Any = _UNSET,
+        clip_lower: Any = _UNSET,
+        strict_inf: Optional[bool] = None,
+        df: Optional[pd.DataFrame] = None,
+        use_aci: Optional[bool] = None,
+        point_forecast: Optional[Dict[str, Union[float, np.ndarray]]] = None,
     ) -> Dict[str, pd.DataFrame]:
         """
-        Compute prediction intervals for all or requested target variables.
+        Compute horizon-wise prediction intervals for all or requested target variables.
 
         Parameters
         ----------
         coverage : float or list of float, default 0.90
-            Desired nominal coverage level(s) (e.g. 0.90 for 90% prediction intervals).
+            Desired nominal coverage level(s) as fractions in ``(0, 1)`` or percentages in ``(1, 100)``.
         conformal : bool, default False
-            If False (default), intervals are computed from simulated sample paths.
-            If True, distribution-free conformal prediction intervals are computed using self.non_conform.
-        target_series : str or list of str, optional
-            Filter output to specific target variable(s).
-        future_exog : pd.DataFrame, optional
-            Future exogenous variables if conformal=True and .sample() was not called first.
+            If ``False``, compute equal-tailed intervals from simulated ``sample_paths``.
+            If ``True``, compute distribution-free conformal intervals from calibrated residuals.
+        target_series : str, list of str, or None, default None
+            Subset of target variable names to compute intervals for. If ``None``, computes for all available series.
+        future_exog : pd.DataFrame or None, default None
+            Future exogenous features used when ``conformal=True``.
+        score : {"symmetric", "signed"} or None, default None
+            Conformal score type (inherits ``.calibrate(...)`` default when ``None``).
+        weight_scheme : {"exp", "linear", "window", None}, optional
+            Chronological weighting scheme for Weighted Conformal Prediction (Nex-CP).
+        decay : float or None, default None
+            Exponential decay factor in ``(0, 1]`` for ``weight_scheme="exp"``.
+        window_size : int or None, optional
+            Sliding window size ``>= 1`` for ``weight_scheme="window"``.
+        clip_lower : float or None, optional
+            Optional lower bound clamp (e.g. ``0.0``) applied to conformal intervals.
+        strict_inf : bool or None, default None
+            Whether out-of-range finite-sample quantiles return ``+inf`` instead of ``max(scores)``.
+        df : pd.DataFrame or None, default None
+            Optional training DataFrame to auto-calibrate if residuals are not yet computed.
+        use_aci : bool or None, default None
+            Whether to use active per-series ACI adaptive miscoverage levels.
+        point_forecast : dict or None, default None
+            Optional precomputed ``{series: array_of_len_H}`` mapping (useful in online ACI loops).
+
+        Returns
+        -------
+        Dict[str, pd.DataFrame]
+            Mapping from target name to a DataFrame indexed by ``h_1``..``h_H`` with ``point_forecast``, ``lower_<pct>``, and ``upper_<pct>`` columns.
         """
-        cov_list = [coverage] if isinstance(coverage, (int, float)) else coverage
-
-        series_keys = list(self.sample_paths.keys()) if hasattr(self, "sample_paths") else getattr(self, "series_ids", [])
-        if target_series is not None:
-            series_keys = [target_series] if isinstance(target_series, str) else target_series
-
-        results = {}
+        cov_list = [coverage] if isinstance(coverage, (int, float)) else list(coverage)
 
         if conformal:
+            if df is not None:
+                self._require_residuals(df)
+            if not hasattr(self, "resid"):
+                raise RuntimeError("No calibration residuals available. Call .calibrate(df) or .sample(df, ...) first.")
+
+            cfg = _resolve_conformal_config(
+                self._conformal_config,
+                score=score,
+                weight_scheme=weight_scheme,
+                decay=decay,
+                window_size=window_size,
+                clip_lower=clip_lower,
+                strict_inf=strict_inf,
+            )
+            is_aci = _resolve_aci_mode(self._aci_active, self._aci_coverage, cov_list, use_aci)
+
+            series_keys = list(self.sample_paths.keys()) if hasattr(self, "sample_paths") else getattr(self, "series_ids", [])
+            if target_series is not None:
+                series_keys = [target_series] if isinstance(target_series, str) else list(target_series)
+
             fc_all = None
-            if not hasattr(self, "point_forecast"):
+            if point_forecast is None and (future_exog is not None or not hasattr(self, "point_forecast")):
                 fc_all = self.model.forecast(self.H, exog=future_exog)
+
+            results = {}
+            all_offsets: Dict[str, Dict[int, Tuple[np.ndarray, np.ndarray]]] = {}
             for s in series_keys:
-                y_hat_s = self.point_forecast[s] if hasattr(self, "point_forecast") else fc_all[s]
+                if point_forecast is not None:
+                    y_hat_s = np.asarray(point_forecast[s], dtype=np.float64).ravel()
+                    if y_hat_s.size != self.H:
+                        raise ValueError(f"point_forecast['{s}'] must have length {self.H}, got {y_hat_s.size}.")
+                elif fc_all is not None:
+                    y_hat_s = np.asarray(fc_all[s], dtype=np.float64).ravel()
+                else:
+                    y_hat_s = np.asarray(self.point_forecast[s], dtype=np.float64).ravel()
+
                 cols = {"point_forecast": y_hat_s}
-                nc_s = self.non_conform[s]
-                n_res = self.n_calib if self.n_calib is not None else len(nc_s)
+                r_s = self.resid[s]
+                offsets_s: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
 
                 for cov in cov_list:
-                    cov_pct = int(cov * 100) if cov <= 1.0 else int(cov)
-                    d = cov if cov <= 1.0 else cov / 100.0
-                    q_which = np.clip(np.ceil(d * (n_res + 1)) / n_res, 0.0, 1.0)
-                    if self.n_calib is not None:
-                        q_hat = np.array([np.quantile(nc_s[h], q_which, method="higher") for h in range(self.H)])
-                    else:
-                        q_val = np.quantile(nc_s, q_which, method="higher")
-                        q_hat = np.repeat(q_val, self.H)
+                    d, cov_pct = _normalize_coverage(cov)
+                    alpha_vec = self._aci_alpha[s] if is_aci else np.full(self.H, 1.0 - d, dtype=np.float64)
+                    q_lo, q_hi = _conformal_interval_offsets(
+                        r_s,
+                        self.H,
+                        self.n_calib,
+                        alpha_vec,
+                        score=cfg["score"],
+                        weight_scheme=cfg["weight_scheme"],
+                        decay=cfg["decay"],
+                        window_size=cfg["window_size"],
+                        strict_inf=cfg["strict_inf"],
+                        is_aci=is_aci,
+                        cache=self._conformal_cache.setdefault(s, {}),
+                    )
+                    lower, upper = _apply_interval_bounds(y_hat_s, q_lo, q_hi, clip_lower=cfg["clip_lower"])
+                    cols[f"lower_{cov_pct}"] = lower
+                    cols[f"upper_{cov_pct}"] = upper
+                    offsets_s[cov_pct] = (q_lo, q_hi)
 
-                    cols[f"lower_{cov_pct}"] = y_hat_s - q_hat
-                    cols[f"upper_{cov_pct}"] = y_hat_s + q_hat
-
+                all_offsets[s] = offsets_s
                 results[s] = pd.DataFrame(cols, index=[f"h_{i + 1}" for i in range(self.H)])
+
+            self.conformal_offsets_ = all_offsets
+            return results
 
         else:
             if not hasattr(self, "sample_paths"):
                 raise RuntimeError("No sample paths available. Call .sample(df, ...) first or set conformal=True.")
 
+            series_keys = list(self.sample_paths.keys())
+            if target_series is not None:
+                series_keys = [target_series] if isinstance(target_series, str) else list(target_series)
+
+            results = {}
             for s in series_keys:
                 paths = self.sample_paths[s]
                 y_hat_s = self.point_forecast[s]
                 cols = {"point_forecast": y_hat_s}
 
                 for cov in cov_list:
-                    cov_pct = int(cov * 100) if cov <= 1.0 else int(cov)
-                    d = cov if cov <= 1.0 else cov / 100.0
+                    d, cov_pct = _normalize_coverage(cov)
                     alpha = 1.0 - d
                     lower_q = alpha / 2.0
                     upper_q = 1.0 - (alpha / 2.0)
@@ -843,16 +1322,21 @@ class mv_prob_forecasts:
 
                 results[s] = pd.DataFrame(cols, index=[f"h_{i + 1}" for i in range(self.H)])
 
-        return results
+            return results
 
     def copy(self):
+        """Return a deep copy of this probabilistic forecaster."""
         return copy.deepcopy(self)
 
 
 # %% ../nbs/modules/04_prob_forecast.ipynb #multi_prob_forecasts_export
 class multi_prob_forecasts:
     """
-    Probabilistic Forecasting Wrapper for Multi-Series Interdependent Machine Learning Models (ml_multi_forecaster).
+    Probabilistic forecasting wrapper for long-format multi-series models (``ml_multi_forecaster``).
+
+    Models cross-series (and, when calibrated, cross-horizon) residual dependence
+    across all series identified by ``model.id_col``. Supports ``.calibrate(df)``,
+    ``.sample(df, ...)``, ``.sample_quantiles(...)``, and ``.prediction_intervals(...)``.
     """
     def __init__(
         self,
@@ -865,6 +1349,30 @@ class multi_prob_forecasts:
         verbose: bool = False,
         n_jobs: int = 1,
     ):
+        """
+        Initialize a multi-series probabilistic forecasting wrapper.
+
+        Parameters
+        ----------
+        model : object
+            Multi-series model implementing ``.id_col``, ``.target_col``, ``.fit(df)``, and ``.forecast(H, exog)``.
+        H : int
+            Forecast horizon (number of steps ahead to predict).
+        n_calibration : int or None, default None
+            Number of rolling/expanding calibration windows for cross-validated residual and covariance estimation.
+            If ``None``, in-sample residuals from fitting on the full training data are used.
+        step_size : int, default 1
+            Step size between consecutive calibration windows when ``n_calibration`` is set.
+        ref_series_id : str or None, default None
+            Series ID whose timestamp index defines CV cutoff dates during calibration.
+            If ``None``, defaults to the shortest series in ``df``.
+        random_state : int, default 42
+            Seed for internal random number generators.
+        verbose : bool, default False
+            Whether to print calibration progress messages.
+        n_jobs : int, default 1
+            Number of parallel workers for calibration folds (``-1`` uses all available CPUs).
+        """
         self.model = model
         self.H = H
         self.n_calib = n_calibration
@@ -878,6 +1386,23 @@ class multi_prob_forecasts:
         self._rng = np.random.default_rng(seed=random_state)
         self.id_col = model.id_col
         self.target_col = model.target_col
+        self._conformal_config = _resolve_conformal_config()
+        self._conformal_cache: Dict[Any, Any] = {}
+        self._aci_active = False
+        self._aci_coverage: Optional[float] = None
+        self._aci_target_alpha: Optional[float] = None
+        self._aci_gamma: Optional[float] = None
+        self._aci_alpha: Optional[Dict[str, np.ndarray]] = None
+        self._aci_history: Dict[str, List[np.ndarray]] = {}
+
+    def _ensure_aci_series(self, series_keys: List[str]) -> None:
+        """Lazily initialize ACI entries for series discovered during calibration."""
+        if not self._aci_active or self._aci_alpha is None or self._aci_target_alpha is None:
+            return
+        for s in series_keys:
+            if s not in self._aci_alpha:
+                self._aci_alpha[s] = np.full(self.H, self._aci_target_alpha, dtype=np.float64)
+                self._aci_history[s] = [self._aci_alpha[s].copy()]
 
     def _compute_residuals(self, df: pd.DataFrame) -> None:
         dfc = df.copy()
@@ -888,13 +1413,15 @@ class multi_prob_forecasts:
         if self.n_calib is not None:
             ref_id = self.ref_series_id
             if ref_id is None:
-                ref_id = min(series_ids, key=lambda s: len(dfc[dfc[self.id_col] == s]))
+                counts = dfc[self.id_col].value_counts()
+                ref_id = min(series_ids, key=lambda s: int(counts.get(s, 0)))
             ref_df = dfc[dfc[self.id_col] == ref_id]
 
             tscv = SplitTimeSeries(n_splits=self.n_calib, test_size=self.H, step_size=self.step_size)
             splits = list(tscv.split(ref_df))
             fold_residuals = {s: [] for s in series_ids}
             exog_cols = [c for c in dfc.columns if c not in [self.id_col, self.target_col]]
+            template = copy.deepcopy(self.model)
 
             def _run_multi_calib_fold(item, fold_model):
                 fold, ref_train_idx, ref_test_idx = item
@@ -912,8 +1439,8 @@ class multi_prob_forecasts:
                 res_s = {}
                 for s in series_ids:
                     s_test = test_fold[test_fold[self.id_col] == s]
-                    y_true_s = s_test[self.target_col].values
-                    y_pred_s = fc_dict[s][:len(y_true_s)]
+                    y_true_s = s_test[self.target_col].to_numpy(dtype=np.float64)
+                    y_pred_s = np.asarray(fc_dict[s], dtype=np.float64)[:len(y_true_s)]
                     res_s[s] = y_true_s - y_pred_s
                 return fold, res_s
 
@@ -921,12 +1448,11 @@ class multi_prob_forecasts:
             if _resolve_n_jobs(self.n_jobs) <= 1 or len(fold_items) <= 1:
                 results = []
                 for item in fold_items:
-                    res = _run_multi_calib_fold(item, self.model)
+                    res = _run_multi_calib_fold(item, copy.deepcopy(template))
                     if self.verbose:
                         print(f"Calibration fold {res[0] + 1}/{self.n_calib} complete.")
                     results.append(res)
             else:
-                template = copy.deepcopy(self.model)
                 _cap_model_inner_threads(template)
                 prefer = "threads" if _prefer_threads_for_model(template) else "processes"
                 results = _run_parallel(
@@ -945,20 +1471,15 @@ class multi_prob_forecasts:
             self.resid = {s: np.column_stack(fold_residuals[s]) for s in series_ids}
             self.non_conform = {s: np.abs(self.resid[s]) for s in series_ids}
 
-            # E_rows = [] # joint error matrix rows
-            # for k in range(self.n_calib):
-            #     for h in range(self.H):
-            #         row = [self.resid[s][h, k] for s in series_ids]
-            #         E_rows.append(row)
-            # self.joint_error_matrix = np.array(E_rows)
-
             # Vectorized construction: (n_calib, H * N) capturing both cross-series and cross-horizon error covariance
             stacked_resids = np.stack([self.resid[s] for s in series_ids], axis=-1)  # (H, n_calib, N)
             self.joint_error_matrix = stacked_resids.transpose(1, 0, 2).reshape(self.n_calib, self.H * N)
+            # Mandatory full-data refit so downstream point forecasts use all T observations
+            self.model.fit(dfc)
         else:
             self.model.fit(dfc)
             _, in_samp_resids = self.model.predict_in_sample()
-            self.resid = in_samp_resids
+            self.resid = {s: np.asarray(in_samp_resids[s], dtype=np.float64) for s in series_ids}
             self.non_conform = {s: np.abs(self.resid[s]) for s in series_ids}
 
             min_len = min(len(self.resid[s]) for s in series_ids)
@@ -966,30 +1487,18 @@ class multi_prob_forecasts:
             self.joint_error_matrix = np.column_stack(E_cols)
 
         # Regularized Covariance & Correlation
-        cov_raw = np.cov(self.joint_error_matrix, rowvar=False)
-        if cov_raw.ndim == 0:
-            cov_raw = np.array([[float(cov_raw)]])
+        self._conformal_cache = {}
+        self.cov_matrix_, self.corr_matrix_ = _regularize_cov_corr(self.joint_error_matrix)
 
-        cov_sym = 0.5 * (cov_raw + cov_raw.T) # make symmetric
-        eigvals, eigvecs = np.linalg.eigh(cov_sym) # eigen decomposition for positive semi-definite projection
-        eigvals_clipped = np.maximum(eigvals, 1e-8)  # clip eigenvalues to avoid negative or zero values
-        cov_psd = eigvecs @ np.diag(eigvals_clipped) @ eigvecs.T # reconstruct the covariance matrix
-        self.cov_matrix_ = cov_psd # store the positive semi-definite covariance matrix
-
-        stds = np.sqrt(np.diag(cov_psd))
-        stds[stds == 0] = 1e-8
-        corr_mat = cov_psd / np.outer(stds, stds)
-        corr_mat = np.clip(corr_mat, -1.0, 1.0)
-        np.fill_diagonal(corr_mat, 1.0)
-        self.corr_matrix_ = corr_mat
-
-        if self.corr_matrix_.shape[0] == len(series_ids): 
+        if self.corr_matrix_.shape[0] == len(series_ids):
             self.cov_df = pd.DataFrame(self.cov_matrix_, index=series_ids, columns=series_ids)
             self.corr_df = pd.DataFrame(self.corr_matrix_, index=series_ids, columns=series_ids)
-        elif self.corr_matrix_.shape[0] == self.H * len(series_ids): # if the covariance matrix is for all horizons and series, create a multi-index for the DataFrame
+        elif self.corr_matrix_.shape[0] == self.H * len(series_ids):
             horizon_series_ids = [f"{s}_h{h+1}" for h in range(self.H) for s in series_ids]
             self.cov_df = pd.DataFrame(self.cov_matrix_, index=horizon_series_ids, columns=horizon_series_ids)
             self.corr_df = pd.DataFrame(self.corr_matrix_, index=horizon_series_ids, columns=horizon_series_ids)
+
+        self._ensure_aci_series(series_ids)
 
     def _require_residuals(self, df: pd.DataFrame) -> None:
         if not hasattr(self, "cov_matrix_"):
@@ -998,26 +1507,134 @@ class multi_prob_forecasts:
     def calibrate(
         self,
         df: pd.DataFrame,
-        delta: Union[float, List[float]] = 0.5,
+        score: Literal["symmetric", "signed"] = "symmetric",
+        weight_scheme: Optional[Literal["exp", "linear", "window"]] = None,
+        decay: float = 0.95,
+        window_size: Optional[int] = None,
+        clip_lower: Optional[float] = None,
+        strict_inf: bool = False,
+        force: bool = False,
     ) -> "multi_prob_forecasts":
-        self.delta = delta
-        self._require_residuals(df)
-        deltas = [delta] if isinstance(delta, (int, float)) else delta
+        """
+        Estimate per-series residuals, fit the base model on full ``df``, compute joint error covariance,
+        and store conformal prediction defaults.
 
-        self.q_hat = {}
-        for s in self.series_ids:
-            q_s = np.empty((self.H, len(deltas)))
-            n_res = self.n_calib if self.n_calib is not None else len(self.non_conform[s])
-            for i in range(self.H):
-                for j, d in enumerate(deltas):
-                    q_which = np.clip(np.ceil(d * (n_res + 1)) / n_res, 0.0, 1.0)
-                    if self.n_calib is not None:
-                        q_s[i, j] = np.quantile(self.non_conform[s][i], q_which, method="higher")
-                    else:
-                        q_s[i, j] = np.quantile(self.non_conform[s], q_which, method="higher")
-            self.q_hat[s] = q_s
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Long-format training DataFrame containing ``id_col``, ``target_col``, and any exogenous columns.
+        score : {"symmetric", "signed"}, default "symmetric"
+            Default conformal nonconformity score (``"symmetric"`` baseline SCP or two-sided ``"signed"``).
+        weight_scheme : {"exp", "linear", "window"} or None, default None
+            Optional chronological weighting scheme for Weighted Conformal Prediction (Nex-CP).
+        decay : float, default 0.95
+            Exponential decay factor in ``(0, 1]`` when ``weight_scheme="exp"``.
+        window_size : int or None, default None
+            Sliding calibration window length ``>= 1`` when ``weight_scheme="window"``.
+        clip_lower : float or None, default None
+            Optional lower bound clamp applied to conformal intervals across series.
+        strict_inf : bool, default False
+            If ``True``, return ``+inf`` when finite-sample conformal quantiles exceed available mass.
+        force : bool, default False
+            If ``True``, recompute calibration residuals even if already present.
 
+        Returns
+        -------
+        multi_prob_forecasts
+            The calibrated wrapper instance (``self``).
+        """
+        self._conformal_config = _resolve_conformal_config(
+            score=score,
+            weight_scheme=weight_scheme,
+            decay=decay,
+            window_size=window_size,
+            clip_lower=clip_lower,
+            strict_inf=strict_inf,
+        )
+        if force or not hasattr(self, "cov_matrix_"):
+            self._compute_residuals(df)
         return self
+
+    def init_aci(
+        self,
+        coverage: float = 0.90,
+        gamma: float = 0.005,
+        series_ids: Optional[List[str]] = None,
+    ) -> "multi_prob_forecasts":
+        """
+        Initialize per-series Adaptive Conformal Inference (ACI) state for online forecasting streams.
+
+        May be called either before or after ``.calibrate(df)``; series discovered during
+        calibration are initialized automatically.
+        """
+        d, _ = _normalize_coverage(coverage)
+        if isinstance(gamma, bool) or not isinstance(gamma, (int, float, np.number)) or float(gamma) <= 0.0:
+            raise ValueError(f"gamma must be strictly positive, got {gamma}.")
+        target_alpha = 1.0 - d
+        keys = list(series_ids) if series_ids is not None else list(getattr(self, "series_ids", []))
+        self._aci_active = True
+        self._aci_coverage = d
+        self._aci_target_alpha = target_alpha
+        self._aci_gamma = float(gamma)
+        self._aci_alpha = {s: np.full(self.H, target_alpha, dtype=np.float64) for s in keys}
+        self._aci_history = {s: [self._aci_alpha[s].copy()] for s in keys}
+        return self
+
+    def update_aci(
+        self,
+        y_true: Union[Dict[str, Union[float, np.ndarray]], float, np.ndarray],
+        lower: Union[Dict[str, Union[float, np.ndarray]], float, np.ndarray],
+        upper: Union[Dict[str, Union[float, np.ndarray]], float, np.ndarray],
+        series: Optional[str] = None,
+        horizon_idx: Optional[int] = None,
+    ) -> Union[np.ndarray, Dict[str, np.ndarray]]:
+        """
+        Update per-series adaptive miscoverage levels after observing realized outcomes.
+
+        Pass dicts keyed by series ID (updating all provided series) or pass ``series=<id>``
+        with scalar/array inputs for a single series.
+        """
+        if not self._aci_active or self._aci_alpha is None:
+            raise RuntimeError("ACI is not initialized. Call .init_aci(coverage=..., gamma=...) first.")
+        if series is not None:
+            self._ensure_aci_series([series])
+            self._aci_alpha[series] = _aci_step_update(
+                self._aci_alpha[series], self._aci_target_alpha, self._aci_gamma,
+                y_true, lower, upper, self.H, horizon_idx=horizon_idx,
+            )
+            self._aci_history[series].append(self._aci_alpha[series].copy())
+            return self._aci_alpha[series].copy()
+
+        if not (isinstance(y_true, dict) and isinstance(lower, dict) and isinstance(upper, dict)):
+            raise TypeError("Pass dicts keyed by series ID for y_true, lower, and upper, or specify series=...")
+        self._ensure_aci_series(list(y_true.keys()))
+        for s, y_s in y_true.items():
+            self._aci_alpha[s] = _aci_step_update(
+                self._aci_alpha[s], self._aci_target_alpha, self._aci_gamma,
+                y_s, lower[s], upper[s], self.H, horizon_idx=horizon_idx,
+            )
+            self._aci_history[s].append(self._aci_alpha[s].copy())
+        return {s: a.copy() for s, a in self._aci_alpha.items()}
+
+    def reset_aci(self) -> "multi_prob_forecasts":
+        """Disable active ACI state and return to static conformal quantiles."""
+        self._aci_active = False
+        self._aci_coverage = None
+        self._aci_target_alpha = None
+        self._aci_gamma = None
+        self._aci_alpha = None
+        self._aci_history = {}
+        return self
+
+    @property
+    def aci_alpha(self) -> Optional[Dict[str, np.ndarray]]:
+        """Current per-series ACI miscoverage vectors (or ``None`` if inactive)."""
+        return None if self._aci_alpha is None else {s: a.copy() for s, a in self._aci_alpha.items()}
+
+    @property
+    def aci_history(self) -> Dict[str, List[np.ndarray]]:
+        """Chronological per-series history of ACI miscoverage vectors."""
+        return {s: [a.copy() for a in hist] for s, hist in self._aci_history.items()}
 
     def sample(
         self,
@@ -1030,34 +1647,40 @@ class multi_prob_forecasts:
         non_negative: bool = True,
     ) -> "multi_prob_forecasts":
         """
-        Draw sample paths from the predictive distribution.
+        Fit the base multi-series model on ``df`` and draw joint simulated future sample paths.
+
         Parameters
         ----------
         df : pd.DataFrame
-            Training data.
+            Long-format training DataFrame.
         n_samples : int, default 1000
-            Number of simulated trajectories.
-        method : {"mvn", "student_t", "copula", "empirical", "kde", "ind_empirical", "ind_kde"}, default "mvn"
-            - "mvn": Multivariate Normal on cross-series residual covariance.
-            - "student_t": Multivariate Student-t on cross-series residual covariance.
-            - "copula": Gaussian Copula coupling cross-series correlation with empirical marginals.
-            - "empirical": Joint empirical residual resampling across series (preserves cross-series covariance).
-            - "kde": Multivariate Kernel Density Estimation smoothed sampling preserving cross-series covariance.
-            - "ind_empirical" (or "ind_emp"): Independent empirical residual resampling per series and horizon (no cross-series covariance).
-            - "ind_kde": Independent 1D Kernel Density Estimation smoothed sampling per series and horizon (no cross-series covariance).
-        future_exog : pd.DataFrame, optional
-            Future exogenous features.
-        target_series : str or list of str, optional
-            Specify which series to return sample paths for. If None, returns all series.
+            Number of Monte Carlo forecast trajectories to generate.
+        method : {"mvn", "student_t", "copula", "empirical", "kde", "ind_empirical", "ind_kde"}, default "empirical"
+            Joint or marginal simulation scheme:
+            ``"empirical"`` resamples joint error vectors across series;
+            ``"kde"`` samples from a multivariate KDE centered on joint residual vectors;
+            ``"mvn"`` draws from the regularized Gaussian covariance;
+            ``"student_t"`` draws heavy-tailed multivariate Student-t innovations;
+            ``"copula"`` couples Gaussian rank dependence with per-series empirical marginals;
+            ``"ind_empirical"`` and ``"ind_kde"`` sample each series/horizon independently.
+        future_exog : pd.DataFrame or None, default None
+            Future exogenous features in long format (matching ``id_col``) covering the ``H``-step horizon.
+        target_series : str, list of str, or None, default None
+            Subset of series IDs to retain in outputs. If ``None``, returns all series.
         df_t_deg : float, default 5.0
-            Degrees of freedom for the Student-t distribution (only used if method="student_t").
+            Degrees of freedom for ``method="student_t"``.
         non_negative : bool, default True
-            Enforce non-negative sample paths.
+            Clip generated trajectories at ``0.0`` (and replace non-finite draws with ``0.0``).
 
         Returns
         -------
         multi_prob_forecasts
-            A new instance of multi_prob_forecasts containing the simulated sample paths and point forecasts.
+            A deep copy populated with ``sample_paths``, ``point_forecast``, ``sample_paths_df``, and ``sample_paths_panel_df``.
+
+        Raises
+        ------
+        ValueError
+            If ``method`` is not recognized or ``target_series`` contains an unknown series ID.
         """
         
         valid_methods = {"mvn", "student_t", "copula", "empirical", "kde", "ind_empirical", "ind_kde"}
@@ -1068,12 +1691,14 @@ class multi_prob_forecasts:
         if method not in valid_methods:
             raise ValueError(f"method='{method}' is not recognised. Choose from: {valid_methods}")
 
+        fresh_calib = not hasattr(self, "cov_matrix_")
         self._require_residuals(df)
         rng = np.random.default_rng(seed=self.random_state)
         series_ids = self.series_ids
         N = len(series_ids)
 
-        self.model.fit(df)
+        if not fresh_calib:
+            self.model.fit(df)
         fc_dict = self.model.forecast(H=self.H, exog=future_exog)
 
         cov_psd = self.cov_matrix_
@@ -1172,26 +1797,19 @@ class multi_prob_forecasts:
             for j, s in enumerate(series_ids):
                 if self.n_calib is not None:
                     for h in range(self.H):
-                        try:
-                            kde_h = gaussian_kde(self.resid[s][h])
-                            innovations[:, h, j] = kde_h.resample(size=n_samples, seed=rng.integers(0, 1_000_000))[0]
-                        except Exception:
-                            innovations[:, h, j] = rng.choice(self.resid[s][h], size=n_samples, replace=True)
+                        innovations[:, h, j] = _sample_kde_1d(self.resid[s][h], n_samples, rng)
                 else:
-                    try:
-                        kde_s = gaussian_kde(self.resid[s])
-                        for h in range(self.H):
-                            innovations[:, h, j] = kde_s.resample(size=n_samples, seed=rng.integers(0, 1_000_000))[0]
-                    except Exception:
-                        for h in range(self.H):
-                            innovations[:, h, j] = rng.choice(self.resid[s], size=n_samples, replace=True)
+                    innovations[:, :, j] = _sample_kde_1d(self.resid[s], (n_samples, self.H), rng)
 
-        new_instance = copy.deepcopy(self)
+        new_instance = copy.copy(self)
+        new_instance._conformal_config = dict(self._conformal_config)
+        new_instance._conformal_cache = {}
+        if self._aci_alpha is not None:
+            new_instance._aci_alpha = {s: a.copy() for s, a in self._aci_alpha.items()}
+            new_instance._aci_history = {s: [a.copy() for a in h] for s, h in self._aci_history.items()}
         new_instance.sample_paths = {}
         new_instance.point_forecast = {}
         new_instance.sample_paths_df = {}
-
-        panel_rows = []
 
         for j, s in enumerate(series_ids):
             y_hat_s = fc_dict[s]
@@ -1218,19 +1836,25 @@ class multi_prob_forecasts:
             new_instance.point_forecast = {s: new_instance.point_forecast[s] for s in target_list}
             new_instance.sample_paths_df = {s: new_instance.sample_paths_df[s] for s in target_list}
 
-        for s, traj in new_instance.sample_paths.items():
-            for m in range(n_samples):
-                for h in range(self.H):
-                    panel_rows.append({
-                        "sample_id": m,
-                        "horizon": h + 1,
-                        self.id_col: s,
-                        "point_forecast": new_instance.point_forecast[s][h],
-                        "sample_path": traj[m, h]
-                    })
-        new_instance.sample_paths_panel_df = pd.DataFrame(panel_rows)
+        new_instance._sample_paths_panel_df = None
 
         return new_instance
+
+    @property
+    def sample_paths_panel_df(self) -> pd.DataFrame:
+        """Long-format DataFrame of simulated sample paths (built lazily and cached on first access)."""
+        if not hasattr(self, "sample_paths"):
+            raise RuntimeError("No sample paths available. Call .sample(df, ...) first.")
+        if getattr(self, "_sample_paths_panel_df", None) is None:
+            n_samples = next(iter(self.sample_paths.values())).shape[0] if self.sample_paths else 0
+            self._sample_paths_panel_df = _build_panel_df(
+                self.sample_paths,
+                self.point_forecast,
+                self.id_col,
+                n_samples,
+                self.H,
+            )
+        return self._sample_paths_panel_df
 
     def sample_quantiles(
         self,
@@ -1238,7 +1862,24 @@ class multi_prob_forecasts:
         target_series: Optional[Union[str, List[str]]] = None,
     ) -> Dict[str, pd.DataFrame]:
         """
-        Compute quantiles from simulated sample paths.
+        Compute forecast quantiles per series from simulated sample paths.
+
+        Parameters
+        ----------
+        quantiles : float or list of float, default [0.05, 0.5, 0.95]
+            Quantile level(s) in ``[0, 1]`` to evaluate at each forecast step.
+        target_series : str, list of str, or None, default None
+            Subset of series IDs to compute quantiles for. If ``None``, computes for all available series.
+
+        Returns
+        -------
+        Dict[str, pd.DataFrame]
+            Mapping from series ID to a DataFrame indexed by ``h_1``..``h_H`` with ``point_forecast`` and ``q_<val>`` columns.
+
+        Raises
+        ------
+        RuntimeError
+            If ``.sample(...)`` has not been called yet.
         """
         if not hasattr(self, "sample_paths"):
             raise RuntimeError("No sample paths available. Call .sample(df, ...) first.")
@@ -1254,8 +1895,9 @@ class multi_prob_forecasts:
             paths = self.sample_paths[s]
             y_hat = self.point_forecast[s]
             cols = {"point_forecast": y_hat}
-            for q in q_list:
-                cols[f"q_{q:.2f}"] = np.quantile(paths, q, axis=0)
+            qs = np.quantile(paths, q_list, axis=0)
+            for q, q_vals in zip(q_list, qs):
+                cols[f"q_{q:.2f}"] = q_vals
             results[s] = pd.DataFrame(cols, index=[f"h_{i + 1}" for i in range(self.H)])
 
         return results
@@ -1266,64 +1908,143 @@ class multi_prob_forecasts:
         conformal: bool = False,
         target_series: Optional[Union[str, List[str]]] = None,
         future_exog: Optional[pd.DataFrame] = None,
+        score: Optional[Literal["symmetric", "signed"]] = None,
+        weight_scheme: Any = _UNSET,
+        decay: Optional[float] = None,
+        window_size: Any = _UNSET,
+        clip_lower: Any = _UNSET,
+        strict_inf: Optional[bool] = None,
+        df: Optional[pd.DataFrame] = None,
+        use_aci: Optional[bool] = None,
+        point_forecast: Optional[Dict[str, Union[float, np.ndarray]]] = None,
     ) -> Dict[str, pd.DataFrame]:
         """
-        Compute prediction intervals for all or requested series.
+        Compute horizon-wise prediction intervals for all or requested series.
 
         Parameters
         ----------
         coverage : float or list of float, default 0.90
-            Desired nominal coverage level(s) (e.g. 0.90 for 90% prediction intervals).
+            Desired nominal coverage level(s) as fractions in ``(0, 1)`` or percentages in ``(1, 100)``.
         conformal : bool, default False
-            If False (default), intervals are computed from simulated sample paths.
-            If True, distribution-free conformal prediction intervals are computed using self.non_conform.
-        target_series : str or list of str, optional
-            Filter output to specific series ID(s).
-        future_exog : pd.DataFrame, optional
-            Future exogenous variables if conformal=True and .sample() was not called first.
+            If ``False``, compute equal-tailed intervals from simulated ``sample_paths``.
+            If ``True``, compute distribution-free conformal intervals from calibrated residuals.
+        target_series : str, list of str, or None, default None
+            Subset of series IDs to compute intervals for. If ``None``, computes for all available series.
+        future_exog : pd.DataFrame or None, default None
+            Future exogenous features in long format used when ``conformal=True``.
+        score : {"symmetric", "signed"} or None, default None
+            Conformal score type (inherits ``.calibrate(...)`` default when ``None``).
+        weight_scheme : {"exp", "linear", "window", None}, optional
+            Chronological weighting scheme for Weighted Conformal Prediction (Nex-CP).
+        decay : float or None, default None
+            Exponential decay factor in ``(0, 1]`` for ``weight_scheme="exp"``.
+        window_size : int or None, optional
+            Sliding window size ``>= 1`` for ``weight_scheme="window"``.
+        clip_lower : float or None, optional
+            Optional lower bound clamp (e.g. ``0.0``) applied to conformal intervals.
+        strict_inf : bool or None, default None
+            Whether out-of-range finite-sample quantiles return ``+inf`` instead of ``max(scores)``.
+        df : pd.DataFrame or None, default None
+            Optional training DataFrame to auto-calibrate if residuals are not yet computed.
+        use_aci : bool or None, default None
+            Whether to use active per-series ACI adaptive miscoverage levels.
+        point_forecast : dict or None, default None
+            Optional precomputed ``{series: array_of_len_H}`` mapping (useful in online ACI loops).
+
+        Returns
+        -------
+        Dict[str, pd.DataFrame]
+            Mapping from series ID to a DataFrame indexed by ``h_1``..``h_H`` with ``point_forecast``, ``lower_<pct>``, and ``upper_<pct>`` columns.
         """
-        cov_list = [coverage] if isinstance(coverage, (int, float)) else coverage
-
-        series_keys = list(self.sample_paths.keys()) if hasattr(self, "sample_paths") else getattr(self, "series_ids", [])
-        if target_series is not None:
-            series_keys = [target_series] if isinstance(target_series, str) else target_series
-
-        results = {}
+        cov_list = [coverage] if isinstance(coverage, (int, float)) else list(coverage)
 
         if conformal:
+            if df is not None:
+                self._require_residuals(df)
+            if not hasattr(self, "resid"):
+                raise RuntimeError("No calibration residuals available. Call .calibrate(df) or .sample(df, ...) first.")
+
+            cfg = _resolve_conformal_config(
+                self._conformal_config,
+                score=score,
+                weight_scheme=weight_scheme,
+                decay=decay,
+                window_size=window_size,
+                clip_lower=clip_lower,
+                strict_inf=strict_inf,
+            )
+            is_aci = _resolve_aci_mode(self._aci_active, self._aci_coverage, cov_list, use_aci)
+
+            series_keys = list(self.sample_paths.keys()) if hasattr(self, "sample_paths") else getattr(self, "series_ids", [])
+            if target_series is not None:
+                series_keys = [target_series] if isinstance(target_series, str) else list(target_series)
+
+            if is_aci:
+                self._ensure_aci_series(series_keys)
+
+            fc_all = None
+            if point_forecast is None and (future_exog is not None or not hasattr(self, "point_forecast")):
+                fc_all = self.model.forecast(self.H, exog=future_exog)
+
+            results = {}
+            all_offsets: Dict[str, Dict[int, Tuple[np.ndarray, np.ndarray]]] = {}
             for s in series_keys:
-                y_hat_s = self.point_forecast[s] if hasattr(self, "point_forecast") else self.model.forecast(self.H, exog=future_exog)[s]
+                if point_forecast is not None:
+                    y_hat_s = np.asarray(point_forecast[s], dtype=np.float64).ravel()
+                    if y_hat_s.size != self.H:
+                        raise ValueError(f"point_forecast['{s}'] must have length {self.H}, got {y_hat_s.size}.")
+                elif fc_all is not None:
+                    y_hat_s = np.asarray(fc_all[s], dtype=np.float64).ravel()
+                else:
+                    y_hat_s = np.asarray(self.point_forecast[s], dtype=np.float64).ravel()
+
                 cols = {"point_forecast": y_hat_s}
-                nc_s = self.non_conform[s]
-                n_res = self.n_calib if self.n_calib is not None else len(nc_s)
+                r_s = self.resid[s]
+                offsets_s: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
 
                 for cov in cov_list:
-                    cov_pct = int(cov * 100) if cov <= 1.0 else int(cov)
-                    d = cov if cov <= 1.0 else cov / 100.0
-                    q_which = np.clip(np.ceil(d * (n_res + 1)) / n_res, 0.0, 1.0)
-                    if self.n_calib is not None:
-                        q_hat = np.array([np.quantile(nc_s[h], q_which, method="higher") for h in range(self.H)])
-                    else:
-                        q_val = np.quantile(nc_s, q_which, method="higher")
-                        q_hat = np.repeat(q_val, self.H)
+                    d, cov_pct = _normalize_coverage(cov)
+                    alpha_vec = self._aci_alpha[s] if is_aci else np.full(self.H, 1.0 - d, dtype=np.float64)
+                    q_lo, q_hi = _conformal_interval_offsets(
+                        r_s,
+                        self.H,
+                        self.n_calib,
+                        alpha_vec,
+                        score=cfg["score"],
+                        weight_scheme=cfg["weight_scheme"],
+                        decay=cfg["decay"],
+                        window_size=cfg["window_size"],
+                        strict_inf=cfg["strict_inf"],
+                        is_aci=is_aci,
+                        cache=self._conformal_cache.setdefault(s, {}),
+                    )
+                    lower, upper = _apply_interval_bounds(y_hat_s, q_lo, q_hi, clip_lower=cfg["clip_lower"])
+                    cols[f"lower_{cov_pct}"] = lower
+                    cols[f"upper_{cov_pct}"] = upper
+                    offsets_s[cov_pct] = (q_lo, q_hi)
 
-                    cols[f"lower_{cov_pct}"] = y_hat_s - q_hat
-                    cols[f"upper_{cov_pct}"] = y_hat_s + q_hat
-
+                all_offsets[s] = offsets_s
                 results[s] = pd.DataFrame(cols, index=[f"h_{i + 1}" for i in range(self.H)])
+
+            self.conformal_offsets_ = all_offsets
+            return results
 
         else:
             if not hasattr(self, "sample_paths"):
                 raise RuntimeError("No sample paths available. Call .sample(df, ...) first or set conformal=True.")
 
+            series_keys = list(self.sample_paths.keys())
+            if target_series is not None:
+                series_keys = [target_series] if isinstance(target_series, str) else list(target_series)
+
+            results = {}
             for s in series_keys:
                 paths = self.sample_paths[s]
                 y_hat_s = self.point_forecast[s]
                 cols = {"point_forecast": y_hat_s}
 
                 for cov in cov_list:
-                    cov_pct = int(cov * 100) if cov <= 1.0 else int(cov)
-                    d = cov if cov <= 1.0 else cov / 100.0
+                    d, cov_pct = _normalize_coverage(cov)
                     alpha = 1.0 - d
                     lower_q = alpha / 2.0
                     upper_q = 1.0 - (alpha / 2.0)
@@ -1332,8 +2053,9 @@ class multi_prob_forecasts:
 
                 results[s] = pd.DataFrame(cols, index=[f"h_{i + 1}" for i in range(self.H)])
 
-        return results
+            return results
 
     def copy(self):
+        """Return a deep copy of this probabilistic forecaster."""
         return copy.deepcopy(self)
 

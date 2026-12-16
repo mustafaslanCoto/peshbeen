@@ -7,13 +7,13 @@ import time
 import copy
 import itertools
 import warnings
-warnings.filterwarnings("ignore")
 
 import numpy as np
 import pandas as pd
 from statsmodels.tsa.stattools import kpss, adfuller
 
 from ..transformations import box_cox_transform
+from ..statstools import lr_trend_model
 from ..model_selection import SplitTimeSeries
 from ..helpers import _run_parallel, _prefer_threads_for_model, _resolve_n_jobs
 from .arima import arima
@@ -58,8 +58,8 @@ def check_stationarity_d(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         while d < max_d:
-            # Check constant series
-            if np.all(y_curr == y_curr[0]):
+            # Check constant / near-constant series
+            if np.allclose(y_curr, y_curr[0], rtol=0.0, atol=1e-12):
                 logs.append({"d": d, "stat": 0.0, "pval": 1.0, "action": "constant_series"})
                 break
 
@@ -176,19 +176,39 @@ def check_seasonal_D(
         except Exception:
             pass
 
-    # 'seas' test: Wang, Smith & Hyndman (2006) F_s > 0.64 via seasonal_decompose
+    # 'seas' test: fast pure-NumPy Wang, Smith & Hyndman (2006) seasonal strength F_s > 0.64
     D = 0
     logs = []
+    m = int(seasonal_length)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         while D < max_D:
-            if len(y_curr) < 2 * seasonal_length or np.all(y_curr == y_curr[0]):
+            n_curr = len(y_curr)
+            if n_curr < 2 * m or np.allclose(y_curr, y_curr[0], rtol=0.0, atol=1e-12):
                 break
             try:
-                from statsmodels.tsa.seasonal import seasonal_decompose
-                decomp = seasonal_decompose(y_curr, period=seasonal_length, model="additive", extrapolate_trend="period")
-                var_resid = float(np.var(decomp.resid, ddof=1))
-                var_sr = float(np.var(decomp.seasonal + decomp.resid, ddof=1))
+                # Classical centered moving average trend
+                if m % 2 == 1:
+                    half = m // 2
+                    kernel = np.full(m, 1.0 / m, dtype=np.float64)
+                    trend_inner = np.convolve(y_curr, kernel, mode="valid")
+                else:
+                    half = m // 2
+                    kernel = np.full(m + 1, 1.0 / m, dtype=np.float64)
+                    kernel[0] = 0.5 / m
+                    kernel[-1] = 0.5 / m
+                    trend_inner = np.convolve(y_curr, kernel, mode="valid")
+
+                valid_idx = np.arange(half, n_curr - half)
+                detrended = y_curr[valid_idx] - trend_inner
+                phases = valid_idx % m
+                phase_means = np.array([detrended[phases == k].mean() for k in range(m)], dtype=np.float64)
+                phase_means -= phase_means.mean()
+                seasonal_inner = phase_means[phases]
+                resid_inner = detrended - seasonal_inner
+
+                var_resid = float(np.var(resid_inner, ddof=1))
+                var_sr = float(np.var(detrended, ddof=1))
                 fs = max(0.0, 1.0 - (var_resid / var_sr)) if var_sr > 1e-12 else 0.0
                 need_diff = (fs > 0.64)
                 logs.append({
@@ -199,7 +219,7 @@ def check_seasonal_D(
                 })
                 if need_diff:
                     D += 1
-                    y_curr = y_curr[seasonal_length:] - y_curr[:-seasonal_length]
+                    y_curr = y_curr[m:] - y_curr[:-m]
                 else:
                     break
             except Exception as ex:
@@ -564,38 +584,37 @@ class auto_arima:
             raise ValueError(f"target_col '{self.target_col}' not found in df. Available: {list(df.columns)}")
 
         start_time = time.time()
-        y_raw = df[self.target_col].values.astype(np.float64)
-
-        # ── Step 1: Stationarity Check for d ──────────────────────────────────
-        if self.d is None:
-            # Transform if Box-Cox is requested for stationarity test
-            y_stat = y_raw
-            if self.box_cox is not False and np.all(y_raw > 0):
-                try:
-                    fixed_lam = self.box_cox if isinstance(self.box_cox, (float, int)) and not isinstance(self.box_cox, bool) else None
-                    y_stat, _ = box_cox_transform(y_raw, lamda=fixed_lam)
-                except Exception:
-                    y_stat = y_raw
-            self.d_, self.stationarity_logs_ = check_stationarity_d(
-                y_stat, max_d=self.max_d, alpha=self.alpha, test=self.stationarity_test
-            )
-        else:
-            self.d_ = int(self.d)
-            self.stationarity_logs_ = [{"d": self.d_, "action": "user_specified_d"}]
-
-        d = self.d_
+        y_raw = df[self.target_col].dropna().to_numpy(dtype=np.float64)
         s = self.s
 
-        # ── Step 1b: Seasonal Integration Order D ─────────────────────────────
-        # Per Hyndman & Khandakar (2008), models with different differencing orders (D=0 vs D=1)
-        # have different sample sizes and non-comparable AICc. Therefore, if D is not explicitly passed,
-        # it is determined once upfront via a seasonal unit root / strength test.
+        # Transform for stationarity tests (Box-Cox + optional deterministic linear trend removal)
+        y_stat = y_raw
+        if self.box_cox is not False:
+            try:
+                fixed_lam = self.box_cox if isinstance(self.box_cox, (float, int)) and not isinstance(self.box_cox, bool) else None
+                is_zero = bool(np.any(y_raw < 1))
+                if not is_zero or np.all(y_raw > -1):
+                    y_stat, _ = box_cox_transform(y_raw, shift=is_zero, box_cox_lmda=fixed_lam)
+            except Exception:
+                y_stat = y_raw
+
+        if self.trend == "linear" and len(y_stat) >= 3:
+            try:
+                if self.change_points is not None:
+                    tr_vals, _, _ = lr_trend_model(y_stat, degree=self.pol_degree, breakpoints=self.change_points, type="piecewise")
+                else:
+                    tr_vals, _, _ = lr_trend_model(y_stat, degree=self.pol_degree)
+                y_stat = y_stat - tr_vals
+            except Exception:
+                pass
+
+        # ── Step 1a: Seasonal Integration Order D (Hyndman-Khandakar: D before d) ─
         if self.D is not None:
-            D = min(int(self.D), self.max_D) if s > 1 else 0
+            D = int(self.D) if s > 1 else 0
             self.seasonal_logs_ = [{"D": D, "action": "user_specified_D"}]
         elif s > 1 and self.max_D > 0:
             D, self.seasonal_logs_ = check_seasonal_D(
-                y_raw,
+                y_stat,
                 seasonal_length=s,
                 max_D=self.max_D,
                 test=self.seasonal_test,
@@ -609,58 +628,75 @@ class auto_arima:
         start_D = D
         D_space = [D]
 
-        evaluated: Dict[Tuple[int, int, int, int, int, int, bool], Tuple[float, Optional[arima]]] = {}
+        # ── Step 1b: Non-Seasonal Integration Order d on (1 - B^s)^D y_stat ───
+        y_for_d = y_stat.copy()
+        if D > 0 and s > 1:
+            for _ in range(D):
+                if len(y_for_d) > s:
+                    y_for_d = y_for_d[s:] - y_for_d[:-s]
+
+        if self.d is None:
+            self.d_, self.stationarity_logs_ = check_stationarity_d(
+                y_for_d, max_d=self.max_d, alpha=self.alpha, test=self.stationarity_test
+            )
+        else:
+            self.d_ = int(self.d)
+            self.stationarity_logs_ = [{"d": self.d_, "action": "user_specified_d"}]
+
+        d = self.d_
+
+        evaluated: Dict[Tuple[int, int, int, int, int, int, bool], Tuple[float, Optional[Any]]] = {}
         records: List[Dict[str, Any]] = []
 
-        # Precompute data_prep and differenced arrays once when lag_transform is None
-        batch_ctx = None
-        if self.lag_transform is None:
-            t_prep0 = time.perf_counter()
-            tmpl = arima(
-                target_col=self.target_col,
-                order=(0, d, 0),
-                seasonal_order=(0, D, 0) if s > 1 else (0, 0, 0),
-                seasonal_length=s if s > 1 else None,
-                lag_transform=None,
-                trend=self.trend,
-                pol_degree=self.pol_degree,
-                ets_params=self.ets_params,
-                change_points=self.change_points,
-                box_cox=self.box_cox,
-                box_cox_biasadj=self.box_cox_biasadj,
-                cat_variables=self.cat_variables,
-                categorical_encoder=self.categorical_encoder,
-                target_encode=self.target_encode,
-                include_constant=False,
-                maxiter=self.maxiter,
-                tol=self.tol,
-            )
-            model_df = tmpl.data_prep(df)
-            X_df = model_df.drop(columns=[self.target_col])
-            tmpl.feature_names_in_ = list(X_df.columns)
-            tmpl.X = X_df.to_numpy(dtype=np.float64) if X_df.shape[1] > 0 else None
-            tmpl.y = model_df[self.target_col].to_numpy(dtype=np.float64)
-            tmpl._raw_y = tmpl.y
-            tmpl._raw_X = tmpl.X
-            tmpl._exog_names = tmpl.feature_names_in_ if tmpl.X is not None else []
-            tmpl._last_index = df.index[-1]
-            tmpl._index_freq = getattr(df.index, "freq", None)
-            tmpl._w_reg, tmpl._w_diff = tmpl._difference_array(tmpl._raw_y, is_2d=False)
-            n_exog_ctx = len(tmpl._exog_names)
-            if n_exog_ctx > 0 and tmpl._raw_X is not None:
-                tmpl._X_reg, tmpl._X_diff = tmpl._difference_array(tmpl._raw_X, is_2d=True)
-            else:
-                tmpl._X_reg = None
-                tmpl._X_diff = None
-            w_c = np.ascontiguousarray(tmpl._w_diff, dtype=np.float64)
-            x_diff_c = np.ascontiguousarray(tmpl._X_diff, dtype=np.float64) if (n_exog_ctx > 0 and tmpl._X_diff is not None) else None
-            batch_ctx = (tmpl, w_c, x_diff_c, n_exog_ctx, time.perf_counter() - t_prep0)
+        # Precompute data_prep (including any lag_transform) and differenced arrays ONCE for Rust batch fitting
+        t_prep0 = time.perf_counter()
+        tmpl = arima(
+            target_col=self.target_col,
+            order=(0, d, 0),
+            seasonal_order=(0, D, 0) if s > 1 else (0, 0, 0),
+            seasonal_length=s if s > 1 else None,
+            lag_transform=self.lag_transform,
+            trend=self.trend,
+            pol_degree=self.pol_degree,
+            ets_params=self.ets_params,
+            change_points=self.change_points,
+            box_cox=self.box_cox,
+            box_cox_biasadj=self.box_cox_biasadj,
+            cat_variables=self.cat_variables,
+            categorical_encoder=self.categorical_encoder,
+            target_encode=self.target_encode,
+            include_constant=False,
+            maxiter=self.maxiter,
+            tol=self.tol,
+        )
+        model_df = tmpl.data_prep(df)
+        X_df = model_df.drop(columns=[self.target_col])
+        tmpl.feature_names_in_ = list(X_df.columns)
+        tmpl.X = X_df.to_numpy(dtype=np.float64) if X_df.shape[1] > 0 else None
+        tmpl.y = model_df[self.target_col].to_numpy(dtype=np.float64)
+        tmpl._raw_y = tmpl.y
+        tmpl._raw_X = tmpl.X
+        tmpl._exog_names = tmpl.feature_names_in_ if tmpl.X is not None else []
+        tmpl._last_index = df.index[-1]
+        tmpl._index_freq = getattr(df.index, "freq", None)
+        tmpl._w_reg, tmpl._w_diff = tmpl._difference_array(tmpl._raw_y, is_2d=False)
+        n_exog_ctx = len(tmpl._exog_names)
+        if n_exog_ctx > 0 and tmpl._raw_X is not None:
+            tmpl._X_reg, tmpl._X_diff = tmpl._difference_array(tmpl._raw_X, is_2d=True)
+        else:
+            tmpl._X_reg = None
+            tmpl._X_diff = None
+        w_c = np.ascontiguousarray(tmpl._w_diff, dtype=np.float64)
+        x_diff_c = np.ascontiguousarray(tmpl._X_diff, dtype=np.float64) if (n_exog_ctx > 0 and tmpl._X_diff is not None) else None
+        prep_elapsed = time.perf_counter() - t_prep0
+        batch_ctx = (tmpl, w_c, x_diff_c, n_exog_ctx, prep_elapsed)
+        cand_fit_times: Dict[Tuple[int, int, int, int, int, int, bool], float] = {}
 
         def _is_valid_cand(p: int, d_v: int, q: int, P: int, D_v: int, Q: int, inc_c: bool) -> bool:
             if not (0 <= p <= self.max_p and 0 <= q <= self.max_q):
                 return False
             if self.s > 1:
-                if not (0 <= P <= self.max_P and 0 <= Q <= self.max_Q and 0 <= D_v <= self.max_D):
+                if not (0 <= P <= self.max_P and 0 <= Q <= self.max_Q and 0 <= D_v <= max(self.max_D, D)):
                     return False
             else:
                 if P != 0 or Q != 0 or D_v != 0:
@@ -671,8 +707,7 @@ class auto_arima:
 
         def _hydrate_arima(cand_tuple, res_dict) -> arima:
             p_v, d_v, q_v, P_v, D_v, Q_v, inc_c = cand_tuple
-            tmpl, _, _, n_exog_ctx, prep_t = batch_ctx
-            mod = copy.deepcopy(tmpl)
+            mod, _, _, n_exog_ctx, prep_t = batch_ctx
             mod.order = (p_v, d_v, q_v)
             mod.p, mod.d, mod.q = p_v, d_v, q_v
             mod.P, mod.D, mod.Q = (P_v, D_v, Q_v) if s > 1 else (0, 0, 0)
@@ -688,15 +723,18 @@ class auto_arima:
                 + (["const"] if inc_c else [])
                 + (list(mod._exog_names) if n_exog_ctx > 0 else [])
             )
-            mod._apply_rust_fit_result(res_dict, n_exog_ctx, time.perf_counter() - prep_t)
+            fit_t = prep_t + cand_fit_times.get(cand_tuple, 0.0)
+            mod._apply_rust_fit_result(res_dict, n_exog_ctx, time.perf_counter() - fit_t)
             return mod
 
         def _eval_batch(cands: List[Tuple[int, int, int, int, int, int, bool]]):
-            # Deduplicate while preserving order
+            # O(1) deduplication while preserving order
             to_run = []
+            seen = set()
             for c in cands:
-                if c in evaluated or any(x == c for x in to_run):
+                if c in evaluated or c in seen:
                     continue
+                seen.add(c)
                 if not _is_valid_cand(*c):
                     evaluated[c] = (np.inf, None)
                     continue
@@ -704,13 +742,6 @@ class auto_arima:
 
             if not to_run:
                 return []
-
-            if batch_ctx is None:
-                out = []
-                for c in to_run:
-                    sc, mod = self._eval_model(df, *c, evaluated, records)
-                    out.append((c, sc, mod))
-                return out
 
             _, w_c, x_diff_c, _, _ = batch_ctx
             specs = [(c[0], c[2], c[3], c[5], c[6]) for c in to_run]
@@ -722,13 +753,15 @@ class auto_arima:
             out = []
             for c, res_d in zip(to_run, res_list):
                 p_v, d_v, q_v, P_v, D_v, Q_v, inc_c = c
+                cand_fit_times[c] = per_cand_time
                 ok = res_d["ok"]
                 if ok:
-                    if self.criterion == "aicc":
+                    crit = self.criterion.lower()
+                    if crit == "aicc":
                         val = float(res_d["aicc"])
-                    elif self.criterion == "aic":
+                    elif crit == "aic":
                         val = float(res_d["aic"])
-                    elif self.criterion == "bic":
+                    elif crit == "bic":
                         val = float(res_d["bic"])
                     else:
                         val = float(res_d["aicc"])
@@ -801,7 +834,7 @@ class auto_arima:
             current_cand = best_cand
             while True:
                 curr_p, curr_d, curr_q, curr_P, curr_D, curr_Q, curr_c = current_cand
-                variations = set()
+                variations: List[Tuple[int, int, int, int, int, int, bool]] = []
 
                 for dp, dq in [
                     (1, 0), (-1, 0), (0, 1), (0, -1),
@@ -810,7 +843,7 @@ class auto_arima:
                     np_p = curr_p + dp
                     nq_q = curr_q + dq
                     if 0 <= np_p <= self.max_p and 0 <= nq_q <= self.max_q:
-                        variations.add((np_p, curr_d, nq_q, curr_P, curr_D, curr_Q, curr_c))
+                        variations.append((np_p, curr_d, nq_q, curr_P, curr_D, curr_Q, curr_c))
 
                 if s > 1:
                     for dP, dQ in [
@@ -820,14 +853,15 @@ class auto_arima:
                         nP_P = curr_P + dP
                         nQ_Q = curr_Q + dQ
                         if 0 <= nP_P <= self.max_P and 0 <= nQ_Q <= self.max_Q:
-                            variations.add((curr_p, curr_d, curr_q, nP_P, curr_D, nQ_Q, curr_c))
+                            variations.append((curr_p, curr_d, curr_q, nP_P, curr_D, nQ_Q, curr_c))
 
                 if self.with_intercept is None:
                     toggle_c = not curr_c
                     if not (toggle_c and (curr_d + curr_D >= 2)):
-                        variations.add((curr_p, curr_d, curr_q, curr_P, curr_D, curr_Q, toggle_c))
+                        variations.append((curr_p, curr_d, curr_q, curr_P, curr_D, curr_Q, toggle_c))
 
-                unevaluated = [v for v in variations if v not in evaluated]
+                # Deterministic order deduplication
+                unevaluated = [v for v in dict.fromkeys(variations) if v not in evaluated]
                 if not unevaluated:
                     break
 
@@ -888,7 +922,7 @@ class auto_arima:
             best_model = None
 
         self.total_search_time_ = time.time() - start_time
-        self.n_models_evaluated_ = len(evaluated)
+        self.n_models_evaluated_ = len(records)
 
         # Store chosen parameters
         bp, bd, bq, bP, bD, bQ, bc = best_cand
@@ -901,9 +935,18 @@ class auto_arima:
         self.P_, self.D_, self.Q_ = self.seasonal_order_
 
         # Create search results DataFrame sorted by score
-        self.search_results_ = pd.DataFrame(records).sort_values("score", ascending=True).reset_index(drop=True)
+        if records:
+            self.search_results_ = pd.DataFrame(records).sort_values("score", ascending=True).reset_index(drop=True)
+        else:
+            self.search_results_ = pd.DataFrame(
+                columns=["p", "d", "q", "P", "D", "Q", "s", "constant", "criterion", "score", "aic", "aicc", "bic", "fit_time"]
+            )
 
-        # Delegate fitted attributes from best_model_
+        self._sync_delegated_attrs()
+        return self
+
+    def _sync_delegated_attrs(self) -> None:
+        """Keep top-level delegated attributes synchronized with `self.best_model_`."""
         if self.best_model_ is not None:
             self.fitted_values = self.best_model_.fitted_values
             self.residuals_ = self.best_model_.residuals_
@@ -914,8 +957,6 @@ class auto_arima:
             self.sigma2_ = self.best_model_.sigma2_
             self.intercept_ = self.best_model_.intercept_
             self.beta_ = self.best_model_.beta_
-
-        return self
 
     def forecast(
         self,
@@ -1157,6 +1198,8 @@ class auto_arima:
         splits = list(tscv.split(df))
         metrics_dict = {m.__name__: [] for m in metrics}
         if h_split_point is not None:
+            if not isinstance(h_split_point, int) or isinstance(h_split_point, bool) or not (0 < h_split_point < test_size):
+                raise ValueError(f"h_split_point must be an int with 0 < h_split_point < test_size ({test_size}), got {h_split_point}.")
             metrics_dict1 = {m.__name__: [] for m in metrics}
             metrics_dict2 = {m.__name__: [] for m in metrics}
 
@@ -1228,32 +1271,28 @@ class auto_arima:
                     mod = _build_fixed_arima(selected_order, selected_seas_order, selected_c)
                     mod.fit(train)
                     self.best_model_ = mod
+                    self._sync_delegated_attrs()
                 exog_t = x_test if x_test.shape[1] > 0 else None
                 bb_forecast = self.forecast(test_size, exog_t)
                 fold_outputs.append(_score_fold(idx, train, test, bb_forecast))
         else:
             prefer = "threads" if _prefer_threads_for_model(self) else "processes"
             if refit_selection:
+                # Each fold already parallelizes candidates across cores via Rayon in Rust;
+                # run folds sequentially when threads would oversubscribe the global Rayon pool.
                 template = copy.deepcopy(self)
-
-                def _run_full_fold(item):
-                    idx, train_index, test_index = item
+                res_list = []
+                for idx, (train_index, test_index) in enumerate(splits):
                     train, test = df.iloc[train_index], df.iloc[test_index]
                     x_test = test.drop(columns=[self.target_col])
                     exog_t = x_test if x_test.shape[1] > 0 else None
                     fm = copy.deepcopy(template)
                     fm.fit(train)
                     bb_fc = fm.forecast(test_size, exog_t)
-                    return (*_score_fold(idx, train, test, bb_fc), fm)
-
-                res_list = _run_parallel(
-                    _run_full_fold,
-                    [(idx, tr_i, te_i) for idx, (tr_i, te_i) in enumerate(splits)],
-                    n_jobs=n_jobs,
-                    prefer=prefer,
-                )
+                    res_list.append((*_score_fold(idx, train, test, bb_fc), fm))
                 fold_outputs = [r[:4] for r in res_list]
-                self.__dict__.update(res_list[-1][4].__dict__)
+                if res_list:
+                    self.__dict__.update(res_list[-1][4].__dict__)
             else:
                 # Fold 0 determines the selected ARIMA structure; remaining folds refit it in parallel
                 tr0, te0 = splits[0]
@@ -1283,7 +1322,9 @@ class auto_arima:
                     prefer=prefer,
                 )
                 fold_outputs.extend(r[:4] for r in tail_list)
-                self.best_model_ = tail_list[-1][4]
+                if tail_list:
+                    self.best_model_ = tail_list[-1][4]
+                    self._sync_delegated_attrs()
 
         cv_frames = []
         for m_vals, m1_vals, m2_vals, split_df in fold_outputs:
@@ -1333,7 +1374,31 @@ class auto_arima:
         updates.update(kwargs)
 
         for k, v in updates.items():
-            if hasattr(self, k):
+            if not hasattr(self, k):
+                raise ValueError(f"Unknown parameter '{k}' for auto_arima.")
+            if k == "criterion":
+                self.criterion = str(v).lower()
+            elif k == "seasonal_length":
+                self.seasonal_length = v
+                self.s = int(v) if (v is not None and v > 1) else 0
+                if self.s <= 1:
+                    self.max_P = 0
+                    self.max_Q = 0
+                    self.max_D = 0
+                    self.start_P = 0
+                    self.start_Q = 0
+                else:
+                    if self.max_P == 0:
+                        self.max_P = 2
+                    if self.max_Q == 0:
+                        self.max_Q = 2
+                    if self.max_D == 0:
+                        self.max_D = 1
+                    if self.start_P == 0:
+                        self.start_P = 1
+                    if self.start_Q == 0:
+                        self.start_Q = 1
+            else:
                 setattr(self, k, v)
         return self
 
