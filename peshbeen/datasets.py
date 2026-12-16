@@ -386,6 +386,20 @@ def load_livestock(columns: list = None) -> pd.DataFrame:
 
 # %% ../nbs/modules/99_datasets.ipynb #de0d3bca
 def load_wales_admissions():
+    """
+    Daily hospital emergency admissions in Wales, UK.
+
+    Returns
+    -------
+    pd.DataFrame
+        DatetimeIndex (``'Date'``), single column ``'admissions'``.
+
+    Examples
+    --------
+    >>> from peshbeen.datasets import load_wales_admissions
+    >>> df = load_wales_admissions()
+    >>> df.head()
+    """
     file_path = _get_data_file_path("wales_admissions.csv")
     try:
         return pd.read_csv(file_path, parse_dates=["Date"]).set_index("Date")
@@ -396,6 +410,20 @@ def load_wales_admissions():
 
 # %% ../nbs/modules/99_datasets.ipynb #9b5da161
 def load_wales_calls():
+    """
+    Daily emergency NHS ambulance/helpline calls in Wales, UK.
+
+    Returns
+    -------
+    pd.DataFrame
+        DatetimeIndex (``'Date'``), single column ``'calls'``.
+
+    Examples
+    --------
+    >>> from peshbeen.datasets import load_wales_calls
+    >>> df = load_wales_calls()
+    >>> df.head()
+    """
     file_path = _get_data_file_path("nhs_calls.csv")
     try:
         return pd.read_csv(file_path, parse_dates=["Date"]).set_index("Date")

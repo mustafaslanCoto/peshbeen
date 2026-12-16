@@ -93,7 +93,19 @@ class naive:
     # ─────────────────────────────────────────────────────────────────────────
 
     def fit(self, df: pd.DataFrame) -> "naive":
-        """Store the cleaned (and optionally transformed) training series."""
+        """
+        Store the cleaned (and optionally Box-Cox transformed) training series.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Training DataFrame containing ``target_col``.
+
+        Returns
+        -------
+        naive
+            Fitted model instance (``self``).
+        """
         model_df = self.data_prep(df)
         self.y = model_df[self.target_col].to_numpy(dtype=np.float64, copy=False)
         return self
@@ -157,9 +169,24 @@ class naive:
         exog: Optional[pd.DataFrame] = None,
     ) -> np.ndarray:
         """
-        Generate naïve forecasts of length ``H``.
+        Generate naïve forecasts of length ``H`` on the original target scale.
 
-        ``exog`` is accepted for API consistency and ignored.
+        Parameters
+        ----------
+        H : int
+            Forecast horizon (number of future steps to predict).
+        exog : pd.DataFrame, optional
+            Accepted for unified forecaster API compatibility; ignored by ``naive``.
+
+        Returns
+        -------
+        np.ndarray
+            1D array of shape ``(H,)`` containing persistence or seasonal-naïve forecasts.
+
+        Raises
+        ------
+        ValueError
+            If called before ``fit()``.
         """
         if not hasattr(self, "y"):
             raise ValueError("Model has not been fitted yet. Call .fit() before forecast().")
@@ -195,7 +222,8 @@ class naive:
 
         return forecasts
 
-    def copy(self):
+    def copy(self) -> "naive":
+        """Return an independent deep copy of this ``naive`` instance."""
         return copy.deepcopy(self)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -212,7 +240,41 @@ class naive:
         h_split_point: Optional[int] = None,
         n_jobs: int = 1,
     ) -> pd.DataFrame:
-        """Run expanding-window time-series cross-validation."""
+        """
+        Run expanding-window time-series cross-validation.
+
+        Populates ``self.cv_summary`` with fold-averaged metrics.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Full DataFrame containing ``target_col``.
+        cv_split : int
+            Number of cross-validation splits.
+        test_size : int
+            Forecast horizon and number of test observations per fold.
+        metrics : callable or list of callable
+            Metric function(s) taking ``(y_true, y_pred)`` (or ``(y_true, y_pred, y_train)``
+            for ``MASE``, ``SMAE``, ``SRMSE``, ``RMSSE``).
+        step_size : int, default 1
+            Number of steps between consecutive CV fold cutoffs.
+        h_split_point : int, optional
+            Optional horizon split point (``0 < h_split_point < test_size``) to also
+            report early vs. late horizon scores in ``self.cv_summary``.
+        n_jobs : int, default 1
+            Number of parallel workers across folds (used when ``box_cox=True``).
+
+        Returns
+        -------
+        pd.DataFrame
+            Long-format fold predictions with columns ``cutoff``, ``fold_index``,
+            ``horizon``, ``split``, ``y_true``, and ``y_pred``.
+
+        Raises
+        ------
+        ValueError
+            If ``h_split_point`` is invalid or any CV fold has an empty training split.
+        """
         if h_split_point is not None:
             if not isinstance(h_split_point, int) or isinstance(h_split_point, bool) or not (0 < h_split_point < test_size):
                 raise ValueError(

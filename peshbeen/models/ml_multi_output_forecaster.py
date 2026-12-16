@@ -597,7 +597,15 @@ class ml_multi_output_forecaster:
         self._fit_estimator()
 
     def fit(self, df: pd.DataFrame) -> None:
-        """Fit the multi-output model to the provided DataFrame."""
+        """
+        Fit the wide multi-output ML forecaster on training data.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Wide-format training DataFrame containing ``target_cols`` and optional
+            exogenous columns.
+        """
         model_df = self.data_prep(df)
         self.X = model_df.drop(columns=self.target_cols)
         self.y = model_df[self.target_cols].to_numpy(dtype=np.float64)
@@ -608,7 +616,19 @@ class ml_multi_output_forecaster:
     # ─────────────────────────────────────────────────────────────────────────
 
     def predict(self, X) -> np.ndarray:
-        """Predict with the fitted multi-output model."""
+        """
+        Predict directly from a pre-built wide feature matrix using the fitted estimator.
+
+        Parameters
+        ----------
+        X : array-like or pd.DataFrame
+            Feature matrix matching ``self.X`` column layout.
+
+        Returns
+        -------
+        np.ndarray
+            Predicted target values of shape ``(n_samples, n_targets)``.
+        """
         return self.model_fit.predict(X)
 
     def predict_in_sample(self) -> Dict[str, np.ndarray]:
@@ -703,7 +723,8 @@ class ml_multi_output_forecaster:
         pen = 2.0 * k * np.log(np.log(n))
         return {col: float(n * np.log(rss[i] / n) + pen) for i, col in enumerate(self.target_cols)}
 
-    def copy(self):
+    def copy(self) -> "ml_multi_output_forecaster":
+        """Return an independent deep copy of this ``ml_multi_output_forecaster`` instance."""
         return copy.deepcopy(self)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -717,8 +738,32 @@ class ml_multi_output_forecaster:
         _prepared_exog: bool = False,
     ) -> Dict[str, np.ndarray]:
         """
-        Generate forecasts for H future time steps recursively across all targets simultaneously
-        using a single contiguous 2D history buffer and zero-copy Rust feature extraction.
+        Generate recursive ``H``-step forecasts simultaneously across all target columns.
+
+        Uses a contiguous 2D history buffer and zero-copy Rust lag/transform extraction.
+
+        Parameters
+        ----------
+        H : int
+            Forecast horizon (positive integer >= 1).
+        exog : pd.DataFrame, optional
+            Future exogenous predictors with at least ``H`` rows. Required whenever
+            the model was fitted with exogenous features.
+        _prepared_exog : bool, default False
+            Internal optimization flag indicating ``exog`` has already been encoded
+            by ``_prepare_fold``.
+
+        Returns
+        -------
+        dict of {str: np.ndarray}
+            Mapping from each target column name in ``target_cols`` to a 1D forecast
+            array of shape ``(H,)`` on the original measurement scale.
+
+        Raises
+        ------
+        ValueError
+            If called before ``fit()``, if ``H < 1``, or if required ``exog`` is missing,
+            incomplete, or shorter than ``H``.
         """
         if not hasattr(self, "model_fit"):
             raise ValueError("Model has not been fitted yet. Call .fit() before .forecast().")
@@ -955,7 +1000,42 @@ class ml_multi_output_forecaster:
         h_split_point: Optional[int] = None,
         n_jobs: int = 1,
     ) -> pd.DataFrame:
-        """Expanding-window cross-validation evaluated across all target variables."""
+        """
+        Run expanding-window cross-validation evaluated across all target columns.
+
+        Populates ``self.cv_summary`` (and ``self.cv_summary_split`` when ``h_split_point``
+        is provided).
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Wide-format DataFrame containing ``target_cols`` and optional exogenous columns.
+        cv_split : int
+            Number of cross-validation splits.
+        test_size : int
+            Forecast horizon and number of test observations per fold.
+        metrics : callable or list of callable
+            Metric function(s) taking ``(y_true, y_pred)`` (or ``(y_true, y_pred, y_train)``
+            for ``MASE``, ``SMAE``, ``SRMSE``, ``RMSSE``).
+        step_size : int, optional
+            Step size between consecutive CV fold cutoffs. Defaults to ``test_size``.
+        h_split_point : int, optional
+            Optional horizon split point (``0 < h_split_point < test_size``) to also
+            populate early vs. late horizon summaries in ``self.cv_summary_split``.
+        n_jobs : int, default 1
+            Number of parallel workers across CV folds (``-1`` uses all available cores).
+
+        Returns
+        -------
+        pd.DataFrame
+            Detailed per-fold, per-target predictions with columns ``fold``, ``target``,
+            ``cutoff_date``, ``horizon``, ``y_true``, and ``y_pred``.
+
+        Raises
+        ------
+        ValueError
+            If ``h_split_point`` is not an integer strictly between ``0`` and ``test_size``.
+        """
         if h_split_point is not None:
             if isinstance(h_split_point, bool) or not isinstance(h_split_point, int) or not (0 < h_split_point < test_size):
                 raise ValueError(f"h_split_point must be an integer with 0 < h_split_point < {test_size}.")

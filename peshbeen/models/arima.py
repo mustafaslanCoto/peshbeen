@@ -599,7 +599,8 @@ class arima:
             return float(np.inf)
         return float(-2.0 * self.llf_ + 2.0 * k * np.log(np.log(n)))
 
-    def copy(self):
+    def copy(self) -> "arima":
+        """Return an independent deep copy of this ``arima`` instance."""
         return copy.deepcopy(self)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -1000,9 +1001,32 @@ class arima:
     def get_name(self):
         return "arima"
 
-    def set_params(self, params: Optional[Dict[str, Any]] = None, **kwargs):
+    def set_params(self, params: Optional[Dict[str, Any]] = None, **kwargs) -> "arima":
         """
-        Update ARIMA configuration from a dict and/or kwargs.
+        Update ARIMA configuration parameters from a dictionary and/or keyword arguments.
+
+        Parameters
+        ----------
+        params : dict, optional
+            Dictionary of parameter updates (allowed keys: ``order``, ``seasonal_order``,
+            ``seasonal_length``, ``box_cox``, ``box_cox_biasadj``, ``include_constant``,
+            ``maxiter``, ``tol``).
+        **kwargs
+            Additional parameter updates passed as keyword arguments (override ``params``
+            on key collision).
+
+        Returns
+        -------
+        arima
+            Updated model instance (``self``).
+
+        Raises
+        ------
+        TypeError
+            If ``params`` is not a dictionary or ``box_cox`` has an invalid type.
+        ValueError
+            If an unknown parameter name is supplied or ``order`` / ``seasonal_order``
+            does not have length 3.
         """
         updates = {}
 

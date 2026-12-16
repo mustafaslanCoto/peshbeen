@@ -107,7 +107,25 @@ class pesh:
     # ─────────────────────────────────────────────────────────────────────────
 
     def fit(self, df: Union[pd.DataFrame, dict]) -> "pesh":
-        """Fit every member model to the training data."""
+        """
+        Fit every member model in the ensemble to the training data.
+
+        Parameters
+        ----------
+        df : pd.DataFrame or dict of {str: pd.DataFrame}
+            Training DataFrame shared by all members, or a dictionary mapping each
+            member name in ``self.models`` to its own training DataFrame.
+
+        Returns
+        -------
+        pesh
+            Fitted ensemble instance (``self``).
+
+        Raises
+        ------
+        KeyError
+            If ``df`` is a dictionary missing an entry for any member model.
+        """
         if isinstance(df, dict):
             missing = [name for name in self.models if name not in df]
             if missing:
@@ -136,7 +154,8 @@ class pesh:
                 self.models[name] = m_fitted
         return self
 
-    def copy(self):
+    def copy(self) -> "pesh":
+        """Return an independent deep copy of this ``pesh`` ensemble."""
         return copy.deepcopy(self)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -191,7 +210,27 @@ class pesh:
         H: int,
         exog: Optional[Union[pd.DataFrame, dict]] = None,
     ) -> pd.DataFrame:
-        """Generate multi-step forecasts for all member models and the combined ``'pesh'`` forecast."""
+        """
+        Generate ``H``-step forecasts for every member model and the weighted ``'pesh'`` ensemble.
+
+        Parameters
+        ----------
+        H : int
+            Forecast horizon (number of future steps to predict).
+        exog : pd.DataFrame or dict of {str: pd.DataFrame}, optional
+            Future exogenous predictors shared across members or keyed by member name.
+
+        Returns
+        -------
+        pd.DataFrame
+            DataFrame of shape ``(H, len(models) + 1)`` with one column per member
+            model plus the weighted ensemble column ``"pesh"``.
+
+        Raises
+        ------
+        ValueError
+            If provided ``exog`` has fewer than ``H`` rows or ``weighting_scheme`` is invalid.
+        """
         forecasts = self._forecast_members(H=H, exog=exog)
         model_keys = list(self.models.keys())
         mat = np.column_stack([forecasts[k] for k in model_keys])
@@ -224,9 +263,50 @@ class pesh:
         """
         Perform expanding-window cross-validation across all ensemble member models.
 
-        Stores the aggregated performance DataFrame in ``self.cv_summary`` (and horizon-split
-        DataFrames in ``self.cv_summary_split`` when ``h_split_point`` is set), and returns the
-        detailed fold-level prediction DataFrame ``cv_df_``.
+        Stores aggregated scores in ``self.cv_summary`` (and horizon-split DataFrames in
+        ``self.cv_summary_split`` when ``h_split_point`` is set) and learned/effective
+        weights in ``self.optimal_weights_``.
+
+        Parameters
+        ----------
+        df : pd.DataFrame or dict of {str: pd.DataFrame}
+            Training/evaluation DataFrame shared across models or keyed by member name.
+        cv_split : int
+            Number of cross-validation splits.
+        test_size : int
+            Forecast horizon and number of test observations per fold.
+        metrics : callable or list of callable
+            Metric function(s) taking ``(y_true, y_pred)`` (or ``(y_true, y_pred, y_train)``
+            for ``MASE``, ``SMAE``, ``SRMSE``, ``RMSSE``).
+        step_size : int, default 1
+            Number of steps between consecutive CV fold cutoffs.
+        metric_to_opt : callable, optional
+            Metric minimized when ``weighting_scheme="optimize"``. Defaults to ``metrics[0]``.
+        weighting_scheme : dict, "optimize", or None, optional
+            Override for ensemble weighting during CV: ``None`` uses ``self.weighting_scheme``
+            (or equal weights), a ``dict`` sets fixed weights, and ``"optimize"`` solves for
+            simplex-constrained optimal weights.
+        optimizer : {"SLSQP", "trust-constr", "COBYLA"}, default "SLSQP"
+            Constrained SciPy optimizer used when ``weighting_scheme="optimize"``.
+        h_split_point : int, optional
+            Optional horizon split point (``0 < h_split_point < test_size``) to also
+            populate ``self.cv_summary_split``.
+        n_jobs : int, default 1
+            Number of parallel workers across CV folds (``-1`` uses all available cores).
+
+        Returns
+        -------
+        pd.DataFrame
+            Fold-level predictions containing ``cutoff``, ``index``, ``split``,
+            ``horizon``, ``y_true``, each member model column, and ``"pesh"``.
+
+        Raises
+        ------
+        ValueError
+            If ``metrics`` is empty, ``h_split_point`` is invalid, member models lack
+            ``target_col``, or ``optimizer`` / ``weighting_scheme`` is unsupported.
+        KeyError
+            If ``df`` is a dict missing any member model key.
         """
         if not isinstance(metrics, list):
             metrics = [metrics]

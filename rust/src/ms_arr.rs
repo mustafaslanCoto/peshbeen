@@ -141,6 +141,7 @@ fn e_step_core(
 }
 
 #[pyfunction]
+#[pyo3(signature = (x, y, coeffs_init, stds_init, pi_init, a_init, switching_var, ridge, n_iter, tol, var_floor, w_floor, penalize_intercept = true))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn ms_arr_em_fit<'py>(
     py: Python<'py>,
@@ -156,6 +157,7 @@ pub fn ms_arr_em_fit<'py>(
     tol: f64,
     var_floor: f64,
     w_floor: f64,
+    penalize_intercept: bool,
 ) -> (
     Bound<'py, PyArray2<f64>>,
     Bound<'py, PyArray1<f64>>,
@@ -265,8 +267,11 @@ pub fn ms_arr_em_fit<'py>(
                         }
                     }
                 }
+                let start_reg = if penalize_intercept { 0 } else { 1 };
                 for a_idx in 0..p_len {
-                    xtx[(a_idx, a_idx)] += ridge;
+                    if a_idx >= start_reg {
+                        xtx[(a_idx, a_idx)] += ridge;
+                    }
                     for b_idx in (a_idx + 1)..p_len {
                         xtx[(b_idx, a_idx)] = xtx[(a_idx, b_idx)];
                     }

@@ -916,7 +916,8 @@ class ml_direct_forecaster:
         self.cv_summary = overall_performance
         return cv_df_
 
-    def copy(self):
+    def copy(self) -> "ml_direct_forecaster":
+        """Return an independent deep copy of this ``ml_direct_forecaster`` instance."""
         return copy.deepcopy(self)
 
     def get_name(self):

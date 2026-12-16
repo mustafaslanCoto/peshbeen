@@ -39,6 +39,21 @@ class SplitTimeSeries:
         self.n_splits = n_splits
 
     def split(self, X):
+        """
+        Generate expanding-window train/test integer index splits over ``X``.
+
+        Parameters
+        ----------
+        X : pd.DataFrame, pd.Series, or array-like
+            Time series dataset whose length determines the split boundaries.
+
+        Yields
+        ------
+        train_index : np.ndarray
+            Integer positional indices for the training window.
+        test_index : np.ndarray
+            Integer positional indices of length ``test_size`` for the evaluation window.
+        """
         n_samples = len(X)
         split_starts = []
         # Start the last test set at the last possible position
@@ -98,7 +113,7 @@ def _model_prep_key(model_obj):
         "box_cox", "lamda", "lamdas", "biasadj", "box_cox_biasadj",
         "difference", "diff", "diffs", "season_diff", "seasonal_diff", "season_diffs",
         "trend", "pol", "pol_degree", "ets_params", "ets_model", "ets_fit",
-        "cps", "change_points", "cons",
+        "cps", "change_points", "cons", "standardize",
         "cat_variables", "cat_encoder", "categorical_encoder", "cat_encoder_key",
         "id_col_encoder", "series_encoding", "target_scaler", "future_exog", "H",
         "add_lags", "exog_scaling", "scale_target", "zero_shift",
@@ -2013,6 +2028,14 @@ def optuna_feature_selection(
         y_tr = np.ascontiguousarray(y_arr[:-val_len], dtype=np.float64)
         y_va = np.ascontiguousarray(y_arr[-val_len:], dtype=np.float64)
 
+        use_std = bool(getattr(fitted_model, "standardize", False))
+        if use_std and X_tr.shape[1] > col_offset:
+            mu_tr = np.mean(X_tr[:, col_offset:], axis=0)
+            sd_tr = np.std(X_tr[:, col_offset:], axis=0, ddof=0)
+            sd_tr = np.where(sd_tr > 1e-12, sd_tr, 1.0)
+            X_tr[:, col_offset:] = (X_tr[:, col_offset:] - mu_tr) / sd_tr
+            X_va[:, col_offset:] = (X_va[:, col_offset:] - mu_tr) / sd_tr
+
         n_comp = fitted_model.N
         p_dim = X_tr.shape[1]
         beta_ols = np.linalg.lstsq(X_tr, y_tr, rcond=None)[0]
@@ -2036,10 +2059,12 @@ def optuna_feature_selection(
         a_init = np.ascontiguousarray(fitted_model._init_A, dtype=np.float64)
 
         import peshbeen._core as _core
+        penalize_intercept = not (use_std and bool(getattr(fitted_model, "cons", False)))
         coeffs_tr, _, _, a_tr, log_forward_tr, *_ = _core.ms_arr_em_fit(
             X_tr, y_tr, coeffs_init, stds_init, pi_init, a_init,
             bool(fitted_model.switching_var), float(fitted_model.ridge),
             int(fitted_model.iter), float(fitted_model.tol), 1e-5, 1e-5,
+            bool(penalize_intercept),
         )
         forward_va = _core.ms_forecast_forward(
             np.ascontiguousarray(log_forward_tr[:, -1], dtype=np.float64),

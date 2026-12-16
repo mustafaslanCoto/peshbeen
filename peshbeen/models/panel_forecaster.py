@@ -646,7 +646,15 @@ class panel_forecaster:
         self._fit_estimator()
 
     def fit(self, df: pd.DataFrame) -> None:
-        """Fit the panel forecaster on the input long-format panel DataFrame."""
+        """
+        Fit the pooled panel ML forecaster on a long-format panel DataFrame.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Long-format panel DataFrame containing a timestamp index, ``id_col``,
+            ``target_col``, and optional exogenous columns.
+        """
         self.df_train = df.copy()
         X, y, _ = self.data_prep(df)
         self.X = X
@@ -989,7 +997,40 @@ class panel_forecaster:
         n_jobs: int = 1,
     ) -> pd.DataFrame:
         """
-        Expanding-window cross-validation evaluated across all series in the panel.
+        Run expanding-window cross-validation aligned across all series in the panel.
+
+        Populates ``self.cv_summary`` with per-series and ``"overall"`` scores.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Long-format panel DataFrame containing ``id_col``, ``target_col``, and
+            optional exogenous columns.
+        cv_split : int
+            Number of cross-validation splits.
+        test_size : int
+            Forecast horizon and number of test dates per fold.
+        metrics : callable or list of callable
+            Metric function(s) taking ``(y_true, y_pred)`` (or ``(y_true, y_pred, y_train)``
+            for ``MASE``, ``SMAE``, ``SRMSE``, ``RMSSE``).
+        step_size : int, optional
+            Step size between consecutive CV fold cutoffs. Defaults to ``test_size``.
+        ref_series_id : str, optional
+            Optional reference series ID whose timestamps define the CV cutoff dates.
+            Defaults to the shortest series in ``df`` so every fold spans all series.
+        n_jobs : int, default 1
+            Number of parallel workers across CV folds (``-1`` uses all available cores).
+
+        Returns
+        -------
+        pd.DataFrame
+            Detailed per-fold, per-series predictions with columns ``fold``,
+            ``id_col``, ``cutoff_date``, ``horizon``, ``y_true``, and ``y_pred``.
+
+        Raises
+        ------
+        ValueError
+            If ``ref_series_id`` is not present in ``df[id_col]``.
         """
         dfc = df.copy().sort_index(kind="stable")
         series_ids = sorted(dfc[self.id_col].dropna().unique().tolist())

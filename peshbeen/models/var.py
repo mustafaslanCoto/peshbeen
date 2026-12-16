@@ -44,6 +44,14 @@ def _norm_lag_list(val: Union[int, List[int]]) -> List[int]:
 
 
 class var:
+    """
+    Vector Autoregression (VAR) forecaster for wide multivariate time series.
+
+    Jointly models multiple target series with per-target or shared lags, rolling/expanding
+    lag transforms, differencing, detrending, Box-Cox variance stabilization, and exogenous
+    regressors using fast Cholesky normal equations (with SVD least-squares fallback).
+    """
+
     def __init__(
         self,
         target_cols: List[str],
@@ -62,7 +70,51 @@ class var:
         categorical_encoder: Optional[Union[Dict[str, Any], Any]] = None,
         verbose: bool = False,
     ) -> None:
-        """Vector Autoregression (VAR) forecaster with automated per-target transformations."""
+        """
+        Initialize the Vector Autoregression (VAR) forecaster.
+
+        Parameters
+        ----------
+        target_cols : list of str
+            Names of the wide-format target columns modeled jointly.
+        lags : int, list of int, or dict
+            Lag specification applied across ``target_cols``. An ``int`` or ``list`` applies
+            uniformly to every target; a ``dict`` maps each target column name to its own
+            ``int`` or ``list`` of positive lag orders.
+        lag_transform : dict of {str: list}, optional
+            Optional mapping from target column name to a list of rolling/expanding
+            transformation objects. Defaults to ``None``.
+        difference : int or dict, optional
+            Ordinary differencing order applied uniformly (``int``) or per target
+            (``dict`` of ``{col: int or None}``). Defaults to ``None``.
+        seasonal_diff : int or dict, optional
+            Seasonal differencing period applied uniformly (``int``) or per target
+            (``dict`` of ``{col: int or None}``). Defaults to ``None``.
+        trend : str or dict, optional
+            Detrending method (``"linear"`` or ``"ets"``) specified globally or per
+            target column. Defaults to ``None``.
+        pol_degree : int or dict, default 1
+            Polynomial degree for ``"linear"`` trend removal, globally or per target.
+        ets_params : dict, optional
+            Optional ETS constructor/fit parameters (shared or keyed by target) used
+            when ``trend`` includes ``"ets"``. Defaults to ``None``.
+        change_points : dict of {str: list of int}, optional
+            Per-target breakpoint indices for piecewise linear detrending. Defaults to ``None``.
+        box_cox : bool, float, int, or dict, optional
+            Box-Cox variance-stabilizing transformation setting applied globally or per
+            target column. Defaults to ``None``.
+        box_cox_biasadj : bool or dict, default False
+            Whether to apply bias-adjusted Box-Cox back-transformation globally or per target.
+        add_constant : bool, default True
+            If ``True``, prepends an intercept column ``"const"`` to the design matrix.
+        cat_variables : list of str, optional
+            Names of categorical exogenous columns in the DataFrame. Defaults to ``None``.
+        categorical_encoder : object or dict, optional
+            Scikit-learn compatible transformer (or single-entry dict ``{target_col: encoder}``
+            identifying which target ``y`` to pass to supervised encoders). Defaults to ``None``.
+        verbose : bool, default False
+            Whether to emit verbose diagnostic output.
+        """
         self.target_cols = list(target_cols)
         self.cat_variables = cat_variables
         if categorical_encoder is not None:
@@ -343,7 +395,20 @@ class var:
     # ─────────────────────────────────────────────────────────────────────────
 
     def fit(self, df: pd.DataFrame) -> "var":
-        """Fit the VAR model using fast Cholesky normal equations (with SVD lstsq fallback)."""
+        """
+        Fit the VAR model using Cholesky normal equations (with SVD least-squares fallback).
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Wide-format training DataFrame containing ``target_cols`` and optional
+            exogenous columns.
+
+        Returns
+        -------
+        var
+            Fitted model instance (``self``).
+        """
         model_df = self.data_prep(df)
         X_df = model_df.drop(columns=self.target_cols)
         if self.cons:
@@ -372,7 +437,19 @@ class var:
     # ─────────────────────────────────────────────────────────────────────────
 
     def predict(self, X) -> np.ndarray:
-        """Predict with the fitted coefficient matrix."""
+        """
+        Predict multivariate responses directly from a pre-built design matrix.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Design matrix matching the feature layout built during ``fit()``.
+
+        Returns
+        -------
+        np.ndarray
+            Predicted values of shape ``(n_targets, n_samples)``.
+        """
         return np.dot(self.coeffs.T, np.asarray(X, dtype=np.float64).T)
 
     def predict_in_sample(self) -> Dict[str, np.ndarray]:
@@ -438,11 +515,13 @@ class var:
 
     @property
     def aic(self) -> float:
+        """Akaike Information Criterion (AIC) using the Lütkepohl multivariate VAR convention."""
         total_params, n, det_cov = self._ic_base()
         return float(det_cov + (2.0 * total_params) / n)
 
     @property
     def aicc(self) -> float:
+        """Small-sample corrected Akaike Information Criterion (AICc)."""
         total_params, n, det_cov = self._ic_base()
         if n - total_params - 1 <= 0:
             return float(np.inf)
@@ -451,17 +530,20 @@ class var:
 
     @property
     def bic(self) -> float:
+        """Bayesian Information Criterion (BIC) using the Lütkepohl multivariate VAR convention."""
         total_params, n, det_cov = self._ic_base()
         return float(det_cov + total_params * np.log(n) / n)
 
     @property
     def hqc(self) -> float:
+        """Hannan-Quinn Information Criterion (HQC) using the Lütkepohl multivariate VAR convention."""
         total_params, n, det_cov = self._ic_base()
         if n <= 2:
             return float(np.inf)
         return float(det_cov + 2.0 * total_params * np.log(np.log(n)) / n)
 
-    def copy(self):
+    def copy(self) -> "var":
+        """Return an independent deep copy of this ``var`` instance."""
         return copy.deepcopy(self)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -473,7 +555,29 @@ class var:
         H: int,
         exog: Optional[pd.DataFrame] = None,
     ) -> Dict[str, np.ndarray]:
-        """Generate recursive multi-step forecasts for H future steps across all targets."""
+        """
+        Generate recursive multi-step forecasts for ``H`` future steps across all targets.
+
+        Parameters
+        ----------
+        H : int
+            Forecast horizon (number of future time steps to predict).
+        exog : pd.DataFrame or np.ndarray, optional
+            Future exogenous predictors with at least ``H`` rows. Required whenever
+            the model was fitted with exogenous features.
+
+        Returns
+        -------
+        dict of {str: np.ndarray}
+            Mapping from each target column name in ``target_cols`` to a 1D forecast
+            array of shape ``(H,)`` on the original scale.
+
+        Raises
+        ------
+        ValueError
+            If called before ``fit()``, if required ``exog`` is missing or too short,
+            or if a configured lag exceeds available training history.
+        """
         if not hasattr(self, "coeffs"):
             raise ValueError("Model has not been fitted yet. Call .fit() before forecast().")
 
@@ -648,7 +752,43 @@ class var:
         h_split_point: Optional[int] = None,
         n_jobs: int = 1,
     ) -> pd.DataFrame:
-        """Expanding-window cross-validation evaluated across all target variables."""
+        """
+        Run expanding-window cross-validation evaluated across all target variables.
+
+        Populates ``self.cv_summary`` (and ``self.cv_summary_split`` when ``h_split_point``
+        is provided).
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Full wide-format DataFrame containing ``target_cols`` and optional exogenous
+            columns.
+        cv_split : int
+            Number of cross-validation splits.
+        test_size : int
+            Forecast horizon and number of test observations per fold.
+        metrics : callable or list of callable
+            Metric function(s) taking ``(y_true, y_pred)`` (or ``(y_true, y_pred, y_train)``
+            for ``MASE``, ``SMAE``, ``SRMSE``, ``RMSSE``).
+        step_size : int, optional
+            Step size between consecutive CV fold cutoffs. Defaults to ``test_size``.
+        h_split_point : int, optional
+            Optional horizon split point (``0 < h_split_point < test_size``) to also
+            report early vs. late horizon scores in ``self.cv_summary_split``.
+        n_jobs : int, default 1
+            Number of parallel workers across folds (``-1`` uses all available cores).
+
+        Returns
+        -------
+        pd.DataFrame
+            Detailed per-fold, per-target predictions with columns ``fold``, ``target``,
+            ``cutoff_date``, ``horizon``, ``y_true``, and ``y_pred``.
+
+        Raises
+        ------
+        ValueError
+            If ``h_split_point`` is not an integer strictly between ``0`` and ``test_size``.
+        """
         if h_split_point is not None:
             if not isinstance(h_split_point, int) or isinstance(h_split_point, bool) or not (0 < h_split_point < test_size):
                 raise ValueError(

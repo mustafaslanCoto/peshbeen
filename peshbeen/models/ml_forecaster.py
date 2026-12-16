@@ -449,11 +449,13 @@ class ml_forecaster:
 
     @property
     def aic(self) -> float:
+        """Akaike Information Criterion (AIC) computed from in-sample residual sum of squares."""
         k, n, rss = self._ic_base()
         return n * np.log(rss / n) + 2 * k
 
     @property
     def aicc(self) -> float:
+        """Small-sample corrected Akaike Information Criterion (AICc)."""
         k, n, rss = self._ic_base()
         aic = n * np.log(rss / n) + 2 * k
         denom = n - k - 1
@@ -463,15 +465,18 @@ class ml_forecaster:
 
     @property
     def bic(self) -> float:
+        """Bayesian Information Criterion (BIC) computed from in-sample residual sum of squares."""
         k, n, rss = self._ic_base()
         return n * np.log(rss / n) + k * np.log(n)
 
     @property
     def hqc(self) -> float:
+        """Hannan-Quinn Information Criterion (HQC) computed from in-sample RSS."""
         k, n, rss = self._ic_base()
         return n * np.log(rss / n) + 2 * k * np.log(np.log(n))
 
-    def copy(self):
+    def copy(self) -> "ml_forecaster":
+        """Return an independent deep copy of this ``ml_forecaster`` instance."""
         return copy.deepcopy(self)
 
     # ─────────────────────────────────────────────────────────────────────────

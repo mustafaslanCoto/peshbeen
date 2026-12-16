@@ -30,6 +30,15 @@ def _ms_arr_tf_name(func: Any, idx: int) -> str:
 
 
 class ms_arr:
+    """
+    Markov-Switching Autoregressive Regression (MS-ARR) forecaster.
+
+    Models regime-switching time series dynamics with ``n_components`` latent Markov
+    states, Gaussian linear emissions (autoregressive lags, lag transforms, and optional
+    exogenous predictors), and a Rust-accelerated Expectation-Maximization (EM) solver
+    using log-space Hamilton filtering and Kim smoothing.
+    """
+
     def __init__(
         self,
         n_components: int,
@@ -54,6 +63,7 @@ class ms_arr:
         n_iter: int = 100,
         tol: float = 1e-3,
         ridge: float = 1e-5,
+        standardize: bool = False,
         coefficients: Optional[np.ndarray] = None,
         stds: Optional[np.ndarray] = None,
         init_state: Optional[np.ndarray] = None,
@@ -61,7 +71,103 @@ class ms_arr:
         random_state: int = 42,
         verbose: bool = False,
     ) -> None:
-        """Markov-Switching Autoregressive Regression (MS-ARR) forecaster."""
+        """
+        Initialize the Markov-Switching Autoregressive Regression (MS-ARR) forecaster.
+
+        Parameters
+        ----------
+        n_components : int
+            Number of latent Markov regimes (>= 1).
+        target_col : str
+            Name of the target column in the input DataFrame.
+        lags : int or list of int, optional
+            Autoregressive lags of the target to include as features. If an ``int``
+            ``k`` is provided, lags ``1..k`` are created; if a ``list`` is provided,
+            those exact positive lag indices are used (deduplicated). Defaults to ``None``.
+        lag_transform : list, optional
+            List of rolling/expanding transformation objects (e.g., ``rolling_mean``,
+            ``expanding_std``) applied to the target series. Defaults to ``None``.
+        difference : int, optional
+            Order of non-seasonal differencing applied before lag generation. Non-positive
+            or ``None`` disables ordinary differencing. Defaults to ``None``.
+        seasonal_diff : int, optional
+            Seasonal differencing period applied after ordinary differencing. Non-positive
+            or ``None`` disables seasonal differencing. Defaults to ``None``.
+        trend : {"linear", "ets"}, optional
+            Detrending method applied prior to differencing: ``"linear"`` fits a global or
+            piecewise polynomial trend; ``"ets"`` fits a ``statsmodels`` ExponentialSmoothing
+            trend. Defaults to ``None``.
+        pol_degree : int, default 1
+            Polynomial degree used when ``trend="linear"``.
+        ets_params : dict, optional
+            Optional keyword arguments forwarded to ``ExponentialSmoothing(...)`` and
+            ``.fit(...)`` when ``trend="ets"``. Defaults to ``None``.
+        change_points : list of int, optional
+            Optional integer breakpoint indices for piecewise linear detrending when
+            ``trend="linear"``. Defaults to ``None``.
+        box_cox : bool, float, or int, default False
+            Whether to apply Box-Cox variance stabilization. ``True`` estimates ``lambda``
+            automatically from the training target; a numeric value fixes ``lambda``;
+            ``False`` disables Box-Cox.
+        box_cox_biasadj : bool, default False
+            If ``True``, applies bias-adjusted back-transformation for mean forecasts
+            when Box-Cox is active.
+        add_constant : bool, default True
+            If ``True``, prepends an intercept column ``"const"`` to the design matrix.
+        cat_variables : list of str, optional
+            Names of categorical exogenous columns in the input DataFrame. Defaults to ``None``.
+        categorical_encoder : object, optional
+            Scikit-learn compatible transformer (e.g., ``OneHotEncoder(handle_unknown="ignore")``)
+            used inside a ``ColumnTransformer`` when ``cat_variables`` is provided.
+            Defaults to ``None``.
+        method : str, default "posterior"
+            Regime inference mode identifier (e.g., ``"posterior"``).
+        switching_var : bool, default True
+            If ``True``, each regime learns its own residual standard deviation; if ``False``,
+            all regimes share a pooled residual standard deviation.
+        startprob_prior : float, default 1e3
+            Dirichlet concentration parameter used to sample initial state probabilities
+            ``pi`` when ``init_state`` is ``None``.
+        transmat_prior : float, default 1e3
+            Dirichlet concentration parameter used to sample each row of the transition
+            matrix ``A`` when ``trans_matrix`` is ``None``.
+        n_iter : int, default 100
+            Maximum number of EM iterations.
+        tol : float, default 1e-3
+            Log-likelihood convergence tolerance; EM stops early (after iteration 10) when
+            ``|LL_t - LL_{t-1}| < tol``.
+        ridge : float, default 1e-5
+            Non-negative L2 ridge regularization penalty added to the M-step normal
+            equations ``X^T W X``.
+        standardize : bool, default False
+            If ``True``, standardizes all non-intercept feature columns inside each training
+            fold (zero mean, unit standard deviation) and leaves the ``"const"`` intercept
+            unpenalized under ``ridge``. Recommended when predictors span different scales
+            and ``ridge`` is tuned or non-trivial.
+        coefficients : np.ndarray, optional
+            Optional user-supplied initial regression coefficient matrix of shape
+            ``(n_components, n_features)``. Defaults to OLS initialization when ``None``.
+        stds : np.ndarray, optional
+            Optional user-supplied initial regime standard deviations of shape
+            ``(n_components,)``. Defaults to OLS residual scale spread when ``None``.
+        init_state : np.ndarray, optional
+            Optional initial state probability vector of shape ``(n_components,)``.
+            Sampled from Dirichlet prior when ``None``.
+        trans_matrix : np.ndarray, optional
+            Optional initial Markov transition matrix of shape ``(n_components, n_components)``.
+            Sampled from Dirichlet prior when ``None``.
+        random_state : int, default 42
+            Seed controlling Dirichlet initialization of ``pi`` and ``A``.
+        verbose : bool, default False
+            If ``True``, prints per-iteration log-likelihood values during EM fitting.
+
+        Raises
+        ------
+        TypeError
+            If ``box_cox``, ``lags``, ``ets_params``, or ``ridge`` has an invalid type.
+        ValueError
+            If ``lags``, ``difference``, ``seasonal_diff``, or ``ridge`` is out of bounds.
+        """
         self.N = int(n_components)
         self.target_col = target_col
         self.cat_variables = cat_variables
@@ -72,6 +178,9 @@ class ms_arr:
         self.iter = int(n_iter)
         self.tol = float(tol)
         self.ridge = self._validate_ridge(ridge)
+        self.standardize = bool(standardize)
+        self._x_mean: Optional[np.ndarray] = None
+        self._x_std: Optional[np.ndarray] = None
         self.verb = verbose
         self.coeffs = np.array(coefficients, dtype=np.float64) if coefficients is not None else None
         self.stds = np.array(stds, dtype=np.float64) if stds is not None else None
@@ -300,6 +409,18 @@ class ms_arr:
             X_df.insert(0, "const", 1.0)
         self.col_names = X_df.columns.tolist()
         self.X = np.ascontiguousarray(X_df.to_numpy(dtype=np.float64))
+        col_offset = 1 if self.cons else 0
+        if self.standardize and self.X.shape[1] > col_offset:
+            X_feat = self.X[:, col_offset:]
+            mu = np.mean(X_feat, axis=0)
+            sd = np.std(X_feat, axis=0, ddof=0)
+            sd = np.where(sd > 1e-12, sd, 1.0)
+            self._x_mean = mu
+            self._x_std = sd
+            self.X[:, col_offset:] = (X_feat - mu) / sd
+        else:
+            self._x_mean = None
+            self._x_std = None
         self.y = np.ascontiguousarray(df_clean[self.target_col].to_numpy(dtype=np.float64))
         self.T = len(self.y)
 
@@ -348,7 +469,10 @@ class ms_arr:
 
         X = self.X
         p = X.shape[1]
-        eye_p = self.ridge * np.eye(p)
+        reg_diag = np.full(p, self.ridge, dtype=np.float64)
+        if self.standardize and self.cons and p > 0:
+            reg_diag[0] = 0.0
+        eye_p = np.diag(reg_diag)
         coeffs, stds = [], []
         total_unnorm_resid = 0.0
         total_unnorm_weights = 0.0
@@ -456,6 +580,7 @@ class ms_arr:
         pi_c = np.ascontiguousarray(self.pi, dtype=np.float64)
         a_c = np.ascontiguousarray(self.A, dtype=np.float64)
 
+        penalize_intercept = not (bool(getattr(self, "standardize", False)) and bool(self.cons))
         (
             self.coeffs,
             self.stds,
@@ -471,6 +596,7 @@ class ms_arr:
             x_c, y_c, c_c, s_c, pi_c, a_c,
             bool(self.switching_var), float(self.ridge),
             int(self.iter), float(self.tol), 1e-5, 1e-5,
+            bool(penalize_intercept),
         )
         self.LL = float(self.loglik)
         if self.verb:
@@ -502,7 +628,7 @@ class ms_arr:
             "preprocess", "orig_target", "has_neg", "is_zero", "trans_data", "fitted_lamda",
             "len", "target_orig", "trend_vals", "lr_model", "ets_model_fit",
             "orig", "orig_d", "_y_hist", "_valid_orig_target", "_valid_trans_data",
-            "col_names", "X", "y", "T", "_ols_beta", "_ols_base_std",
+            "col_names", "X", "y", "T", "_ols_beta", "_ols_base_std", "_x_mean", "_x_std",
         )
         deep_attrs = {"preprocess", "lr_model", "ets_model_fit"}
         state = {
@@ -521,7 +647,19 @@ class ms_arr:
         return self._run_em()
 
     def fit(self, df: pd.DataFrame) -> float:
-        """Fit the MS-ARR model using the Rust-accelerated EM algorithm."""
+        """
+        Fit the MS-ARR model on training data using the Rust-accelerated EM algorithm.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Training DataFrame containing ``target_col`` and any exogenous columns.
+
+        Returns
+        -------
+        float
+            Final log-likelihood achieved at convergence or after ``n_iter`` iterations.
+        """
         self.data_prep(df)
         return self._run_em()
 
@@ -579,7 +717,15 @@ class ms_arr:
     # ─────────────────────────────────────────────────────────────────────────
 
     def predict_proba(self) -> np.ndarray:
-        """Return posterior state probability matrix ``(N, len(orig_target))`` without mutating ``self.posterior``."""
+        """
+        Return smoothed posterior state probabilities without mutating ``self.posterior``.
+
+        Returns
+        -------
+        np.ndarray
+            Array of shape ``(n_components, len(orig_target))`` with leading ``NaN``s
+            for observations dropped during differencing or lag construction.
+        """
         n_orig = len(self.orig_target)
         n_post = self.posterior.shape[1]
         if n_post < n_orig:
@@ -588,7 +734,15 @@ class ms_arr:
         return self.posterior.copy()
 
     def predict_states(self) -> np.ndarray:
-        """Return most likely regime at each step (``np.nan`` for leading dropped lag steps)."""
+        """
+        Return the most likely regime index at each time step.
+
+        Returns
+        -------
+        np.ndarray
+            1D array of length ``len(orig_target)`` containing regime indices
+            ``0 .. n_components - 1`` (and ``np.nan`` for leading dropped lag/diff rows).
+        """
         n_orig = len(self.orig_target)
         n_post = self.posterior.shape[1]
         valid_states = np.argmax(self.posterior, axis=0)
@@ -614,11 +768,13 @@ class ms_arr:
 
     @property
     def aic(self) -> float:
+        """Akaike Information Criterion (AIC) evaluated on the fitted log-likelihood."""
         k, _ = self._ic_base()
         return float(2.0 * k - 2.0 * self.LL)
 
     @property
     def aicc(self) -> float:
+        """Small-sample corrected Akaike Information Criterion (AICc)."""
         k, n = self._ic_base()
         if n - k - 1 <= 0:
             return float(np.inf)
@@ -626,17 +782,20 @@ class ms_arr:
 
     @property
     def bic(self) -> float:
+        """Bayesian Information Criterion (BIC) evaluated on the fitted log-likelihood."""
         k, n = self._ic_base()
         return float(-2.0 * self.LL + k * np.log(n))
 
     @property
     def hqc(self) -> float:
+        """Hannan-Quinn Information Criterion (HQC) evaluated on the fitted log-likelihood."""
         k, n = self._ic_base()
         if n <= 2:
             return float(np.inf)
         return float(-2.0 * self.LL + 2.0 * k * np.log(np.log(n)))
 
-    def copy(self):
+    def copy(self) -> "ms_arr":
+        """Return an independent deep copy of this ``ms_arr`` instance."""
         return copy.deepcopy(self)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -649,7 +808,33 @@ class ms_arr:
         exog: Optional[pd.DataFrame] = None,
         _prepared_exog: bool = False,
     ) -> np.ndarray:
-        """Generate multi-step probability-weighted forecasts for H future steps."""
+        """
+        Generate recursive probability-weighted forecasts for ``H`` future steps.
+
+        Parameters
+        ----------
+        H : int
+            Forecast horizon (number of future time steps to predict).
+        exog : pd.DataFrame or np.ndarray, optional
+            Future exogenous predictors with at least ``H`` rows. Required whenever
+            the model was fitted with exogenous features.
+        _prepared_exog : bool, default False
+            Internal optimization flag indicating ``exog`` has already been encoded
+            by ``_prepare_fold``.
+
+        Returns
+        -------
+        np.ndarray
+            1D array of shape ``(H,)`` containing point forecasts on the original
+            target scale. Also populates ``self.forecast_forward``,
+            ``self.state_forecasts``, and ``self.forecast_ps``.
+
+        Raises
+        ------
+        ValueError
+            If called before ``fit()``, if required ``exog`` is missing or too short,
+            or if ``max(lags)`` exceeds available training history.
+        """
         if not self.is_fitted:
             raise ValueError("Model has not been fitted yet. Call .fit() before forecast().")
 
@@ -726,6 +911,10 @@ class ms_arr:
         # ── Recursive forecast loop ───────────────────────────────────────────
         raw_forecasts = np.empty(H, dtype=np.float64)
         coeffs = self.coeffs
+        x_mean = getattr(self, "_x_mean", None)
+        x_std = getattr(self, "_x_std", None)
+        use_std = bool(getattr(self, "standardize", False)) and x_mean is not None and x_std is not None
+        inv_std = (1.0 / x_std) if use_std else None
 
         for t in range(H):
             curr_len = t_init + t
@@ -743,6 +932,9 @@ class ms_arr:
                             inp_buf[off_tf + idx_tf] = float(np.asarray(func(hist_view, is_forecast=True))[-1])
                         except TypeError:
                             inp_buf[off_tf + idx_tf] = float(np.asarray(func(hist_view))[-1])
+
+            if use_std:
+                inp_buf[off_exo:] = (inp_buf[off_exo:] - x_mean) * inv_std
 
             state_preds = coeffs @ inp_buf
             self.forecast_ps[:, t] = state_preds
@@ -806,10 +998,45 @@ class ms_arr:
         n_jobs: int = 1,
     ) -> pd.DataFrame:
         """
-        Run leakage-free expanding-window cross-validation.
+        Run leakage-free expanding-window time-series cross-validation.
 
-        Each fold fits cleanly on its own training split (never pre-fitting on full ``df``)
-        and does not permanently mutate ``self.iter``.
+        Each fold clones a clean unfitted template (never pre-fitting on full ``df``)
+        and restores initial HMM priors before fitting. Populates ``self.cv_summary``
+        and updates fitted attributes from the final fold without permanently mutating
+        ``self.iter``.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Full DataFrame containing ``target_col`` and any exogenous columns.
+        cv_split : int
+            Number of cross-validation splits.
+        test_size : int
+            Forecast horizon and number of test observations per fold.
+        metrics : callable or list of callable
+            Metric function(s) taking ``(y_true, y_pred)`` (or ``(y_true, y_pred, y_train)``
+            for ``MASE``, ``SMAE``, ``SRMSE``, ``RMSSE``).
+        step_size : int, default 1
+            Number of steps between consecutive CV fold cutoffs.
+        n_iter : int, optional
+            Optional temporary override for EM ``n_iter`` during cross-validation.
+            Defaults to the model's ``n_iter``.
+        h_split_point : int, optional
+            Optional horizon split point (``0 < h_split_point < test_size``) to also
+            report early vs. late horizon scores in ``self.cv_summary``.
+        n_jobs : int, default 1
+            Number of parallel workers across folds (``-1`` uses all available cores).
+
+        Returns
+        -------
+        pd.DataFrame
+            Long-format fold predictions with columns ``cutoff``, ``fold_index``,
+            ``horizon``, ``split``, ``y_true``, and ``y_pred``.
+
+        Raises
+        ------
+        ValueError
+            If ``h_split_point`` is not an integer strictly between ``0`` and ``test_size``.
         """
         if h_split_point is not None:
             if not isinstance(h_split_point, int) or isinstance(h_split_point, bool) or not (0 < h_split_point < test_size):
@@ -922,7 +1149,32 @@ class ms_arr:
         return cv_df_
 
     def set_params(self, params: Optional[Dict[str, Any]] = None, **kwargs) -> "ms_arr":
-        """Update MS-ARR hyperparameters and configuration, resetting fitted state."""
+        """
+        Update MS-ARR hyperparameters and configuration, resetting fitted state.
+
+        Parameters
+        ----------
+        params : dict, optional
+            Dictionary of parameter names and new values (any constructor hyperparameter
+            except pre-fitted array overrides ``coefficients``, ``stds``, ``init_state``,
+            ``trans_matrix``).
+        **kwargs
+            Additional parameter updates passed as keyword arguments (override ``params``
+            on key collision).
+
+        Returns
+        -------
+        ms_arr
+            Updated model instance (``self``) with fitted state cleanly reset.
+
+        Raises
+        ------
+        TypeError
+            If ``params`` is neither ``None`` nor a ``dict``, or if a parameter value has
+            an invalid type.
+        ValueError
+            If an unknown parameter name is supplied or a numeric parameter is out of range.
+        """
         updates: Dict[str, Any] = {}
         if params is not None:
             if not isinstance(params, dict):
@@ -935,7 +1187,7 @@ class ms_arr:
             "trend", "pol_degree", "ets_params", "change_points", "box_cox",
             "box_cox_biasadj", "add_constant", "cat_variables", "categorical_encoder",
             "method", "switching_var", "startprob_prior", "transmat_prior",
-            "n_iter", "tol", "ridge", "random_state", "verbose",
+            "n_iter", "tol", "ridge", "standardize", "random_state", "verbose",
         }
         unknown = set(updates) - allowed
         if unknown:
@@ -945,6 +1197,8 @@ class ms_arr:
         for k, v in updates.items():
             if k == "ridge":
                 self.ridge = self._validate_ridge(v)
+            elif k == "standardize":
+                self.standardize = bool(v)
             elif k == "n_components":
                 if isinstance(v, bool) or not isinstance(v, (int, np.integer)) or int(v) < 1:
                     raise ValueError("n_components must be an integer >= 1.")
@@ -1031,8 +1285,14 @@ class ms_arr:
     # PARAMETER SUMMARY (O(T p^2) weighted algebra, no O(T^2) dense diag)
     # ─────────────────────────────────────────────────────────────────────────
 
-    def get_param_spec(self):
-        """Compute and store coefficient tables, regime statistics, and fit diagnostics."""
+    def get_param_spec(self) -> None:
+        """
+        Compute and store per-regime parameter summary tables and goodness-of-fit diagnostics.
+
+        Populates ``self.regime_fitted``, ``self.weighted_fitted``, ``self.regime_r2``,
+        ``self.r2``, and ``self.param_spec_df`` (containing coefficient estimates, standard
+        errors, t-statistics, and two-sided p-values across regimes).
+        """
         # Regime-weighted predictions without 3D tensor allocation or clobbering 2D self.fitted
         raw_preds = self.coeffs @ self.X.T  # (N, T)
         self.regime_fitted = raw_preds * self.posterior
@@ -1056,7 +1316,10 @@ class ms_arr:
         df_resid = max(T - p, 1)
 
         blocks = []
-        eye_reg = self.ridge * np.eye(p)
+        reg_diag = np.full(p, self.ridge, dtype=np.float64)
+        if self.standardize and self.cons and p > 0:
+            reg_diag[0] = 0.0
+        eye_reg = np.diag(reg_diag)
         for s in range(self.N):
             w = self.posterior[s]  # (T,)
             resid = self.y - (self.X @ self.coeffs[s])

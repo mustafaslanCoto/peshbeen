@@ -1365,7 +1365,29 @@ class auto_arima:
         return "auto_arima"
 
     def set_params(self, params: Optional[Dict[str, Any]] = None, **kwargs) -> "auto_arima":
-        """Update auto_arima search parameters."""
+        """
+        Update ``auto_arima`` search parameters from a dictionary and/or keyword arguments.
+
+        Parameters
+        ----------
+        params : dict, optional
+            Dictionary mapping valid ``auto_arima`` attribute names (e.g., ``criterion``,
+            ``seasonal_length``, ``max_p``, ``max_q``, ``stepwise``) to new values.
+        **kwargs
+            Additional parameter updates passed as keyword arguments.
+
+        Returns
+        -------
+        auto_arima
+            Updated model instance (``self``).
+
+        Raises
+        ------
+        TypeError
+            If ``params`` is neither ``None`` nor a dictionary.
+        ValueError
+            If an unknown parameter name is supplied.
+        """
         updates = {}
         if params is not None:
             if not isinstance(params, dict):

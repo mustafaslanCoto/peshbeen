@@ -860,8 +860,35 @@ class mv_prob_forecasts:
         """
         Update per-series adaptive miscoverage levels after observing realized outcomes.
 
-        Pass dicts keyed by series name (updating all provided series) or pass ``series=<name>``
-        with scalar/array inputs for a single series.
+        Parameters
+        ----------
+        y_true : dict, float, or np.ndarray
+            Observed actual value(s): either a dict keyed by series name or a scalar/array
+            when ``series`` is specified.
+        lower : dict, float, or np.ndarray
+            Previously issued lower prediction interval bound(s) matching ``y_true``.
+        upper : dict, float, or np.ndarray
+            Previously issued upper prediction interval bound(s) matching ``y_true``.
+        series : str, optional
+            Target series name when updating a single series directly with scalar/array
+            inputs. When ``None``, ``y_true``, ``lower``, and ``upper`` must be dicts.
+        horizon_idx : int, optional
+            Optional 0-indexed horizon position to update when only one horizon step is
+            revealed (e.g., delayed multi-step feedback).
+
+        Returns
+        -------
+        np.ndarray or dict of {str: np.ndarray}
+            Updated ``alpha`` vector for ``series``, or dict of updated vectors per series.
+
+        Raises
+        ------
+        RuntimeError
+            If ACI has not been initialized via ``init_aci()``.
+        TypeError
+            If ``series`` is ``None`` and inputs are not dictionaries.
+        ValueError
+            If a specified series name is not in the initialized ACI state.
         """
         if not self._aci_active or self._aci_alpha is None:
             raise RuntimeError("ACI is not initialized. Call .init_aci(coverage=..., gamma=...) first.")
@@ -1566,6 +1593,26 @@ class multi_prob_forecasts:
 
         May be called either before or after ``.calibrate(df)``; series discovered during
         calibration are initialized automatically.
+
+        Parameters
+        ----------
+        coverage : float, default 0.90
+            Target nominal coverage in ``(0, 1)`` or ``(1, 100)``.
+        gamma : float, default 0.005
+            Positive online feedback step size.
+        series_ids : list of str, optional
+            Optional explicit list of series IDs to pre-initialize before calibration.
+            Defaults to discovered series IDs when ``None``.
+
+        Returns
+        -------
+        multi_prob_forecasts
+            The wrapper instance (``self``).
+
+        Raises
+        ------
+        ValueError
+            If ``gamma <= 0`` or ``coverage`` is invalid.
         """
         d, _ = _normalize_coverage(coverage)
         if isinstance(gamma, bool) or not isinstance(gamma, (int, float, np.number)) or float(gamma) <= 0.0:
@@ -1591,8 +1638,33 @@ class multi_prob_forecasts:
         """
         Update per-series adaptive miscoverage levels after observing realized outcomes.
 
-        Pass dicts keyed by series ID (updating all provided series) or pass ``series=<id>``
-        with scalar/array inputs for a single series.
+        Parameters
+        ----------
+        y_true : dict, float, or np.ndarray
+            Observed actual value(s): either a dict keyed by series ID or a scalar/array
+            when ``series`` is specified.
+        lower : dict, float, or np.ndarray
+            Previously issued lower prediction interval bound(s) matching ``y_true``.
+        upper : dict, float, or np.ndarray
+            Previously issued upper prediction interval bound(s) matching ``y_true``.
+        series : str, optional
+            Target series ID when updating a single series directly with scalar/array
+            inputs. When ``None``, ``y_true``, ``lower``, and ``upper`` must be dicts.
+        horizon_idx : int, optional
+            Optional 0-indexed horizon position to update when only one horizon step is
+            revealed.
+
+        Returns
+        -------
+        np.ndarray or dict of {str: np.ndarray}
+            Updated ``alpha`` vector for ``series``, or dict of updated vectors per series.
+
+        Raises
+        ------
+        RuntimeError
+            If ACI has not been initialized via ``init_aci()``.
+        TypeError
+            If ``series`` is ``None`` and inputs are not dictionaries.
         """
         if not self._aci_active or self._aci_alpha is None:
             raise RuntimeError("ACI is not initialized. Call .init_aci(coverage=..., gamma=...) first.")

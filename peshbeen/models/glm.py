@@ -319,7 +319,19 @@ class glm:
     # ─────────────────────────────────────────────────────────────────────────
 
     def fit(self, df: pd.DataFrame) -> "glm":
-        """Fit the GLM to the training data."""
+        """
+        Fit the GLM to the training data after applying configured preprocessing.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Training DataFrame containing ``target_col`` and any exogenous columns.
+
+        Returns
+        -------
+        glm
+            Fitted model instance (``self``).
+        """
         if hasattr(self, "in_samp_resids"):
             del self.in_samp_resids
 
@@ -406,6 +418,7 @@ class glm:
 
     @property
     def aic(self) -> float:
+        """Akaike Information Criterion (AIC) from the fitted statsmodels GLM."""
         return float(self.result.aic)
 
     @property
@@ -420,6 +433,7 @@ class glm:
 
     @property
     def bic(self) -> float:
+        """Bayesian Information Criterion (BIC) from the fitted statsmodels GLM."""
         return float(self.result.bic)
 
     @property
@@ -432,7 +446,8 @@ class glm:
         llf = float(self.result.llf)
         return float(-2.0 * llf + 2.0 * k * np.log(np.log(n)))
 
-    def copy(self):
+    def copy(self) -> "glm":
+        """Return an independent deep copy of this ``glm`` instance."""
         return copy.deepcopy(self)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -445,7 +460,26 @@ class glm:
         exog: Optional[pd.DataFrame] = None,
     ) -> np.ndarray:
         """
-        Multi-step forecast using direct link-inverse evaluation (10x-50x faster than statsmodels predict).
+        Generate ``H``-step ahead forecasts using direct link-inverse evaluation.
+
+        Parameters
+        ----------
+        H : int
+            Forecast horizon (number of future steps to predict).
+        exog : pd.DataFrame or np.ndarray, optional
+            Future exogenous predictors with at least ``H`` rows. Required whenever
+            the model was fitted with exogenous variables.
+
+        Returns
+        -------
+        np.ndarray
+            1D array of shape ``(H,)`` containing forecasts on the original scale.
+
+        Raises
+        ------
+        ValueError
+            If called before ``fit()``, if required ``exog`` is missing or too short,
+            or if ``max(lags)`` exceeds available training history.
         """
         if not hasattr(self, "result"):
             raise ValueError("Model has not been fitted yet. Call .fit() before forecast().")
@@ -600,7 +634,41 @@ class glm:
         h_split_point: Optional[int] = None,
         n_jobs: int = 1,
     ) -> pd.DataFrame:
-        """Run expanding-window time-series cross-validation."""
+        """
+        Run expanding-window time-series cross-validation.
+
+        Populates ``self.cv_summary`` and updates fitted state from the final fold.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Full DataFrame containing ``target_col`` and any exogenous columns.
+        cv_split : int
+            Number of cross-validation splits.
+        test_size : int
+            Forecast horizon and number of test observations per fold.
+        metrics : callable or list of callable
+            Metric function(s) taking ``(y_true, y_pred)`` (or ``(y_true, y_pred, y_train)``
+            for ``MASE``, ``SMAE``, ``SRMSE``, ``RMSSE``).
+        step_size : int, default 1
+            Number of steps between consecutive CV fold cutoffs.
+        h_split_point : int, optional
+            Optional horizon split point (``0 < h_split_point < test_size``) to also
+            report early vs. late horizon scores in ``self.cv_summary``.
+        n_jobs : int, default 1
+            Number of parallel workers across folds (``-1`` uses all available cores).
+
+        Returns
+        -------
+        pd.DataFrame
+            Long-format fold predictions with columns ``cutoff``, ``fold_index``,
+            ``horizon``, ``split``, ``y_true``, and ``y_pred``.
+
+        Raises
+        ------
+        ValueError
+            If ``h_split_point`` is not an integer strictly between ``0`` and ``test_size``.
+        """
         if h_split_point is not None:
             if not isinstance(h_split_point, int) or isinstance(h_split_point, bool) or not (0 < h_split_point < test_size):
                 raise ValueError(
@@ -707,7 +775,31 @@ class glm:
         return cv_df_
 
     def set_params(self, params: Optional[Dict[str, Any]] = None, **kwargs) -> "glm":
-        """Update GLM configuration parameters and return ``self``."""
+        """
+        Update GLM configuration parameters and return ``self``.
+
+        Parameters
+        ----------
+        params : dict, optional
+            Dictionary of parameter updates (keys from ``family``, ``lags``,
+            ``lag_transform``, ``difference``, ``seasonal_diff``, ``trend``, ``pol_degree``,
+            ``change_points``, ``box_cox``, ``box_cox_biasadj``, ``add_constant``,
+            ``offset``, ``exposure``, ``freq_weights``, ``var_weights``, ``missing``).
+        **kwargs
+            Additional parameter updates passed as keyword arguments.
+
+        Returns
+        -------
+        glm
+            Updated model instance (``self``).
+
+        Raises
+        ------
+        TypeError
+            If ``params`` is not a dictionary or ``box_cox`` has an invalid type.
+        ValueError
+            If an unknown parameter name or invalid differencing order is given.
+        """
         updates = {}
         if params is not None:
             if not isinstance(params, dict):
