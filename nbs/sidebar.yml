@@ -9,10 +9,12 @@ website:
       - section: guide
         contents:
           - guide/01_model_zoo.ipynb
-          - guide/02_stationarity_detrending.ipynb
-          - guide/03_auto_transformation.ipynb
-          - guide/04_prob_forecasting.ipynb
-          - guide/05_hyperparameter_tuning.ipynb
+          - guide/02_regime_switching.ipynb
+          - guide/03_multivariate_panel.ipynb
+          - guide/04_stationarity_detrending.ipynb
+          - guide/05_feature_engineering.ipynb
+          - guide/06_probabilistic_forecasting.ipynb
+          - guide/07_tuning_feature_selection.ipynb
       - section: modules
         contents:
           - modules/01_metrics.ipynb

@@ -29,20 +29,25 @@
       style: docked
       search: true
       contents:
-        - text: "Quick Start"
+        - text: "Home & Quick Start"
           file: index.ipynb
-        - text: "User Guide"
-          file: user_guide.ipynb
-        - text: "Model Zoo"
-          file: guide/01_model_zoo.ipynb
-        - text: "Stationarity & Detrending Strategies"
-          file: guide/02_stationarity_detrending.ipynb
-        - text: "Automatic Transformations"
-          file: guide/03_auto_transformation.ipynb
-        - text: "Probabilistic Forecasting"
-          file: guide/04_prob_forecasting.ipynb
-        - text: "Hyperparameter Tuning"
-          file: guide/05_hyperparameter_tuning.ipynb
+        - section: "User Guide"
+          href: user_guide.ipynb
+          contents:
+            - text: "1. Univariate Models & Ensembling"
+              file: guide/01_model_zoo.ipynb
+            - text: "2. Markov-Switching Models"
+              file: guide/02_regime_switching.ipynb
+            - text: "3. Multivariate & Panel Forecasting"
+              file: guide/03_multivariate_panel.ipynb
+            - text: "4. Stationarity, Diagnostics & Detrending"
+              file: guide/04_stationarity_detrending.ipynb
+            - text: "5. Feature Engineering & Transforms"
+              file: guide/05_feature_engineering.ipynb
+            - text: "6. Probabilistic & Conformal Forecasting"
+              file: guide/06_probabilistic_forecasting.ipynb
+            - text: "7. Tuning & Feature Selection"
+              file: guide/07_tuning_feature_selection.ipynb
         - text: "API Reference"
           file: api/api.ipynb
 
