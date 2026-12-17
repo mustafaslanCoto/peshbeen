@@ -2,6 +2,9 @@ website:
   sidebar:
     contents:
       - index.ipynb
+      - nbdev.yml
+      - sidebar.yml
+      - styles.css
       - user_guide.ipynb
       - section: api
         contents:
@@ -15,6 +18,25 @@ website:
           - guide/05_feature_engineering.ipynb
           - guide/06_probabilistic_forecasting.ipynb
           - guide/07_tuning_feature_selection.ipynb
+      - section: images
+        contents:
+          - images/dlsg.png
+          - images/peshbeen_favicon.svg
+          - images/peshbeen_favicon_64.png
+          - images/peshbeen_logo_transparent.png
+          - images/peshbeen_logo_transparent.svg
+          - section: temp
+            contents:
+              - images/temp/favicon_64.png
+              - images/temp/logo.png
+              - images/temp/logo.svg
+              - images/temp/logo_transparent.png
+              - images/temp/logo_transparent.svg
+              - images/temp/peshbeen_favicon.svg
+              - images/temp/peshbeen_favicon_32.png
+              - images/temp/peshbeen_favicon_64_bellup.png
+              - images/temp/peshbeen_logo_bellup.png
+              - images/temp/peshbeen_logo_bellup.svg
       - section: modules
         contents:
           - modules/01_metrics.ipynb
@@ -42,3 +64,42 @@ website:
               - modules/models/13_auto_arima.ipynb
               - modules/models/90_herne_pesh.ipynb
             href: modules/models/00_index.ipynb
+          - section: catboost_info
+            contents:
+              - modules/catboost_info/catboost_training.json
+              - modules/catboost_info/learn_error.tsv
+              - modules/catboost_info/time_left.tsv
+              - section: learn
+                contents:
+                  - modules/catboost_info/learn/events.out.tfevents
+      - section: site_libs
+        contents:
+          - section: bootstrap
+            contents:
+              - site_libs/bootstrap/bootstrap-2c353fb1ee9795f3e46801e7bd733d82.min.css
+              - site_libs/bootstrap/bootstrap-icons.css
+              - site_libs/bootstrap/bootstrap-icons.woff
+              - site_libs/bootstrap/bootstrap.min.js
+          - section: clipboard
+            contents:
+              - site_libs/clipboard/clipboard.min.js
+          - section: quarto-html
+            contents:
+              - site_libs/quarto-html/anchor.min.js
+              - site_libs/quarto-html/popper.min.js
+              - site_libs/quarto-html/quarto-syntax-highlighting-64a204ab8560d761af7679ceaba22944.css
+              - site_libs/quarto-html/quarto.js
+              - site_libs/quarto-html/tippy.css
+              - site_libs/quarto-html/tippy.umd.min.js
+              - section: tabsets
+                contents:
+                  - site_libs/quarto-html/tabsets/tabsets.js
+          - section: quarto-nav
+            contents:
+              - site_libs/quarto-nav/headroom.min.js
+              - site_libs/quarto-nav/quarto-nav.js
+          - section: quarto-search
+            contents:
+              - site_libs/quarto-search/autocomplete.umd.js
+              - site_libs/quarto-search/fuse.min.js
+              - site_libs/quarto-search/quarto-search.js

@@ -22,6 +22,24 @@ commit](https://img.shields.io/github/last-commit/mustafaslanCoto/peshbeen.png)]
 [![GitHub
 issues](https://img.shields.io/github/issues/mustafaslanCoto/peshbeen.png)](https://github.com/mustafaslanCoto/peshbeen/issues)
 
+**Peshbeen** (from Kurdish *pesh* “front” + *been* “to see” →
+**foresight**) is a Python forecasting library backed by a **native Rust
+core (`peshbeen._core`)**. Instead of forcing separate APIs for
+statistical models, gradient-boosted trees, regime-switching systems,
+and uncertainty wrappers, `peshbeen` puts the entire forecasting
+lifecycle behind a single, model-agnostic contract.
+
+Compare **ETS**, **ARIMA / Auto-ARIMA**, **LightGBM / XGBoost / CatBoost
+/ TabPFN**, **Poisson/Gamma GLMs**, **Markov-switching models
+([`ms_arr`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_arr.html#ms_arr),
+[`ms_var`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_var.html#ms_var))**,
+**VAR**, **global panels
+([`panel_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/panel_forecast.html#panel_forecaster),
+[`ml_multi_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ml_multi_forecast.html#ml_multi_forecaster))**,
+and metric-optimized **ensembles
+([`pesh`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/herne_pesh.html#pesh))**
+without rewriting a single line of preprocessing or evaluation code.
+
 ## Why `peshbeen`?
 
 - **One Unified Interface Across 14 Forecasters:** `.fit(df)`,
@@ -34,6 +52,12 @@ issues](https://img.shields.io/github/issues/mustafaslanCoto/peshbeen.png)](http
   transforms**, and **evaluation metrics** — delivering
   single-digit-millisecond fits and GIL-free parallel cross-validation
   (`n_jobs=-1`).
+- **Multi-Series & Global Panel Forecasting
+  ([`panel_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/panel_forecast.html#panel_forecaster),
+  [`ml_multi_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ml_multi_forecast.html#ml_multi_forecaster)):**
+  Forecast many series at once with a single pooled global model or
+  cross-series lag interdependencies, accelerated by Rust panel feature
+  builders (`panel_build_features_rs`, `panel_step_features_window_rs`).
 - **First-Class Markov-Switching Models
   ([`ms_arr`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_arr.html#ms_arr),
   [`ms_var`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_var.html#ms_var)):**
@@ -76,18 +100,11 @@ calibrated scenarios or conformal intervals.
 | **Compiled native Rust core** | **Yes** ([`ets`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ets.html#ets), [`arima`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/arima.html#arima), `auto_arima`, [`ms_arr`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_arr.html#ms_arr), [`ms_var`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_var.html#ms_var), transforms, metrics) | No (Python/Numba/Cython deps) | Numba / C++ (`statsforecast`) | No (Python/pandas/Numba) | No (PyTorch / stats backends) |
 | **Markov-switching (`MS-ARR` & `MS-VAR`)** | **Built-in** (Rust EM + Optuna) | No | No | No | No |
 | **Per-series lags & transforms in wide VAR / MS-VAR** | **Yes** (`dict` per target) | No | N/A | N/A | No |
+| **Multi-series & global panel forecasting** | **Built-in** ([`panel_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/panel_forecast.html#panel_forecaster), [`ml_multi_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ml_multi_forecast.html#ml_multi_forecaster) with Rust panel feature kernels) | Partial | `mlforecast` | `ForecasterRecursiveMultiSeries` | Global models |
 | **Piecewise-linear & ETS detrending across all models** | **Built-in** | Manual pipelines | Manual | Manual / exogenous | Manual |
 | **Joint scenarios (`copula`, `mvn`, `student_t`) + Nex-CP & ACI conformal** | **Built-in** | Partial | Conformal in `mlforecast` (no Nex-CP/ACI) | Bootstrapped intervals | Quantile / Monte Carlo |
 | **Joint Optuna + Pareto/Shadow feature selection** | **Built-in** (incl. [`ms_arr`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_arr.html#ms_arr) & multi) | Grid/Random search | External | Grid/Bayes + RFECV | External |
 | **Deep learning (LSTM, N-BEATS, Transformers)** | Under consideration for future releases | Partial | `neuralforecast` | No | **Yes** |
-
-> If your workflow is centered on deep-learning sequence architectures
-> or fitting tens of thousands of univariate statistical series at once,
-> specialized stacks such as `Darts` or `Nixtla` are strong choices
-> today. `peshbeen` focuses on unifying classical statistics, tabular
-> ML, regime-switching, and modern conformal/scenario uncertainty behind
-> one fast, coherent API — with deep-learning models under consideration
-> for future releases.
 
 ## Installation
 
