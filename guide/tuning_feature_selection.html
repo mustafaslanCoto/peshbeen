@@ -1,0 +1,1166 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en"><head>
+
+<meta charset="utf-8">
+<meta name="generator" content="quarto-1.11.9">
+
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+
+
+<title>7. Hyperparameter Tuning &amp; Feature Selection – peshbeen</title>
+<style>
+/* Default styles provided by pandoc.
+** See https://pandoc.org/MANUAL.html#variables-for-html for config info.
+*/
+span.smallcaps{font-variant: small-caps;}
+div.columns{display: flex; gap: 1.5em;}
+div.column{flex: auto;}
+@media screen {
+div.columns{gap: min(4vw, 1.5em);}
+div.column{overflow-x: auto;}
+}
+div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+ul.task-list{list-style: none;}
+ul.task-list li input[type="checkbox"] {
+  width: 0.8em;
+  margin: 0 0.8em 0.2em -1em; /* quarto-specific, see https://github.com/quarto-dev/quarto-cli/issues/4556 */ 
+  vertical-align: middle;
+}
+/* CSS for syntax highlighting */
+html { -webkit-text-size-adjust: 100%; }
+pre > code.sourceCode { white-space: pre; position: relative; }
+pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+pre > code.sourceCode > span:empty { height: 1.2em; }
+.sourceCode { overflow: visible; }
+code.sourceCode > span { color: inherit; text-decoration: inherit; }
+div.sourceCode { margin: 1em 0; }
+pre.sourceCode { margin: 0; }
+@media screen {
+div.sourceCode { overflow: auto; }
+}
+@media print {
+pre > code.sourceCode { white-space: pre-wrap; }
+pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+}
+pre.numberSource code
+  { counter-reset: source-line 0; }
+pre.numberSource code > span
+  { position: relative; left: -4em; counter-increment: source-line; }
+pre.numberSource code > span > a:first-child::before
+  { content: counter(source-line);
+    position: relative; left: -1em; text-align: right; vertical-align: baseline;
+    border: none; display: inline-block;
+    -webkit-touch-callout: none; -webkit-user-select: none;
+    -khtml-user-select: none; -moz-user-select: none;
+    -ms-user-select: none; user-select: none;
+    padding: 0 4px; width: 4em;
+  }
+pre.numberSource { margin-left: 3em;  padding-left: 4px; }
+div.sourceCode
+  {   }
+@media screen {
+pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+}
+</style>
+
+
+<script src="https://cdn.jsdelivr.net/npm/jquery@3.5.1/dist/jquery.min.js" integrity="sha384-ZvpUoO/+PpLXR1lu4jmpXWu80pZlYUAfxl5NsBMWOEPSjUn/6Z/hRTt8+pR6L4N2" crossorigin="anonymous"></script><script src="../site_libs/quarto-nav/quarto-nav.js"></script>
+<script src="../site_libs/quarto-nav/headroom.min.js"></script>
+<script src="../site_libs/clipboard/clipboard.min.js"></script>
+<script src="../site_libs/quarto-search/autocomplete.umd.js"></script>
+<script src="../site_libs/quarto-search/fuse.min.js"></script>
+<script src="../site_libs/quarto-search/quarto-search.js"></script>
+<meta name="quarto:offset" content="../">
+<link href="../images/peshbeen_favicon_64.png" rel="icon" type="image/png">
+<script src="../site_libs/quarto-html/quarto.js" type="module"></script>
+<script src="../site_libs/quarto-html/tabsets/tabsets.js" type="module"></script>
+<script src="../site_libs/quarto-html/scrollable-regions/scrollable-regions.js" type="module"></script>
+<script src="../site_libs/quarto-html/popper.min.js"></script>
+<script src="../site_libs/quarto-html/tippy.umd.min.js"></script>
+<script src="../site_libs/quarto-html/anchor.min.js"></script>
+<link href="../site_libs/quarto-html/tippy.css" rel="stylesheet">
+<link href="../site_libs/quarto-html/quarto-syntax-highlighting-63b5708e65d6cd79cd7618c58d0c21e7.css" rel="stylesheet" id="quarto-text-highlighting-styles">
+<script src="../site_libs/bootstrap/bootstrap.min.js"></script>
+<link href="../site_libs/bootstrap/bootstrap-icons.css" rel="stylesheet">
+<link href="../site_libs/bootstrap/bootstrap-cd7a3641581cd9251f8ca682c40d5642.min.css" rel="stylesheet" append-hash="true" id="quarto-bootstrap" data-mode="light">
+<script id="quarto-search-options" type="application/json">{
+  "location": "sidebar",
+  "copy-button": false,
+  "collapse-after": 3,
+  "panel-placement": "start",
+  "type": "textbox",
+  "limit": 50,
+  "keyboard-shortcut": [
+    "f",
+    "/",
+    "s"
+  ],
+  "show-item-context": false,
+  "language": {
+    "search-no-results-text": "No results",
+    "search-matching-documents-text": "matching documents",
+    "search-copy-link-title": "Copy link to search",
+    "search-hide-matches-text": "Hide additional matches",
+    "search-more-match-text": "more match in this document",
+    "search-more-matches-text": "more matches in this document",
+    "search-clear-button-title": "Clear",
+    "search-text-placeholder": "",
+    "search-detached-cancel-button-title": "Cancel",
+    "search-submit-button-title": "Submit",
+    "search-label": "Search"
+  }
+}</script>
+<script src="https://cdn.jsdelivr.net/npm/requirejs@2.3.6/require.min.js" integrity="sha384-c9c+LnTbwQ3aujuU7ULEPVvgLs+Fn6fJUvIGTsuu1ZcCf11fiEubah0ttpca4ntM sha384-6V1/AdqZRWk1KAlWbKBlGhN7VG4iE/yAZcO6NZPMF8od0vukrvr0tg4qY6NSrItx" crossorigin="anonymous"></script>
+
+<script type="application/javascript">define('jquery', [],function() {return window.jQuery;})</script>
+
+
+<link rel="stylesheet" href="../styles.css">
+</head>
+
+<body class="nav-sidebar docked quarto-light"><a id="quarto-skip-link" class="visually-hidden-focusable" href="#quarto-document-content">Skip to main content</a>
+
+<div id="quarto-search-results"></div>
+  <header id="quarto-header" class="headroom fixed-top">
+  <nav class="quarto-secondary-nav" aria-label="Toolbar">
+    <div class="container-fluid d-flex">
+      <button type="button" class="quarto-btn-toggle btn" data-bs-toggle="collapse" role="button" data-bs-target=".quarto-sidebar-collapse-item" aria-controls="quarto-sidebar" aria-expanded="false" aria-label="Toggle sidebar navigation" onclick="if (window.quartoToggleHeadroom) { window.quartoToggleHeadroom(); }">
+        <i class="bi bi-layout-text-sidebar-reverse"></i>
+      </button>
+        <nav class="quarto-page-breadcrumbs" aria-label="Breadcrumbs"><ol class="breadcrumb"><li class="breadcrumb-item"><a href="../user_guide.html">User Guide</a></li><li class="breadcrumb-item"><a href="../guide/tuning_feature_selection.html">7. Tuning &amp; Feature Selection</a></li></ol></nav>
+        <a class="flex-grow-1" data-bs-toggle="collapse" data-bs-target=".quarto-sidebar-collapse-item" onclick="if (window.quartoToggleHeadroom) { window.quartoToggleHeadroom(); }">      
+        </a>
+      <button type="button" class="btn quarto-search-button" aria-label="Search" onclick="window.quartoOpenSearch();">
+        <i class="bi bi-search"></i>
+      </button>
+    </div>
+  </nav>
+</header>
+<!-- content -->
+<div id="quarto-content" class="quarto-container page-columns page-rows-contents page-layout-article">
+<!-- sidebar -->
+  <nav id="quarto-sidebar" class="sidebar collapse collapse-horizontal quarto-sidebar-collapse-item sidebar-navigation docked overflow-auto" aria-label="Site">
+    <div class="pt-lg-2 mt-2 text-left sidebar-header">
+      <a href="../index.html" class="sidebar-logo-link">
+      <img src="../images/peshbeen_logo_transparent.png" alt="" class="sidebar-logo light-content py-0 d-lg-inline d-none">
+      <img src="../images/peshbeen_logo_transparent.png" alt="" class="sidebar-logo dark-content py-0 d-lg-inline d-none">
+      </a>
+      <div class="sidebar-tools-main">
+    <a href="https://github.com/mustafaslanCoto/peshbeen" title="" class="quarto-navigation-tool px-1" aria-label=""><i class="bi bi-github"></i></a>
+</div>
+      </div>
+        <div class="mt-2 flex-shrink-0 align-items-center">
+        <div class="sidebar-search">
+        <div id="quarto-search" class="" title="Search"></div>
+        </div>
+        </div>
+    <div class="sidebar-menu-container"> 
+    <ul class="list-unstyled mt-1">
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../index.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">Home &amp; Quick Start</span></a>
+  </div>
+</li>
+        <li class="sidebar-item sidebar-item-section">
+      <div class="sidebar-item-container"> 
+            <a href="../user_guide.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text" id="quarto-sidebar-section-1-label">User Guide</span></a>
+            <button type="button" class="sidebar-item-toggle text-start" data-bs-toggle="collapse" data-bs-target="#quarto-sidebar-section-1" aria-controls="quarto-sidebar-section-1" aria-expanded="true" aria-label="Toggle section: User Guide">
+              <i class="bi bi-chevron-right ms-2" aria-hidden="true"></i>
+            </button> 
+      </div>
+      <ul id="quarto-sidebar-section-1" aria-labelledby="quarto-sidebar-section-1-label" class="collapse list-unstyled sidebar-section depth1 show">  
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../guide/model_zoo.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">1. Univariate Models &amp; Ensembling</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../guide/regime_switching.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">2. Markov-Switching Models</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../guide/multivariate_panel.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">3. Multivariate &amp; Panel Forecasting</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../guide/stationarity_detrending.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">4. Stationarity, Diagnostics &amp; Detrending</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../guide/feature_engineering.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">5. Feature Engineering &amp; Transforms</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../guide/probabilistic_forecasting.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">6. Probabilistic &amp; Conformal Forecasting</span></a>
+  </div>
+</li>
+          <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../guide/tuning_feature_selection.html" class="sidebar-item-text sidebar-link active">
+ <span class="menu-text">7. Tuning &amp; Feature Selection</span></a>
+  </div>
+</li>
+      </ul>
+  </li>
+        <li class="sidebar-item">
+  <div class="sidebar-item-container"> 
+  <a href="../api/api.html" class="sidebar-item-text sidebar-link">
+ <span class="menu-text">API Reference</span></a>
+  </div>
+</li>
+    </ul>
+    </div>
+</nav>
+<div id="quarto-sidebar-glass" class="quarto-sidebar-collapse-item" data-bs-toggle="collapse" data-bs-target=".quarto-sidebar-collapse-item"></div>
+<!-- margin-sidebar -->
+    <div id="quarto-margin-sidebar" class="sidebar margin-sidebar">
+        <nav id="TOC" role="doc-toc" aria-labelledby="toc-title" class="toc-active">
+    <h2 id="toc-title">Table of Contents</h2>
+   
+  <ul>
+  <li><a href="#univariate-tuning-with-optuna_tune" id="toc-univariate-tuning-with-optuna_tune" class="nav-link active" data-scroll-target="#univariate-tuning-with-optuna_tune">1. Univariate Tuning with <code>optuna_tune</code></a>
+  <ul>
+  <li><a href="#machine-learning-forecaster-lgbmregressor" id="toc-machine-learning-forecaster-lgbmregressor" class="nav-link" data-scroll-target="#machine-learning-forecaster-lgbmregressor">Machine Learning Forecaster (<code>LGBMRegressor</code>)</a></li>
+  <li><a href="#tuning-classical-ets-arima-markov-switching-ms_arr-models" id="toc-tuning-classical-ets-arima-markov-switching-ms_arr-models" class="nav-link" data-scroll-target="#tuning-classical-ets-arima-markov-switching-ms_arr-models">Tuning Classical (<code>ets</code>, <code>arima</code>) &amp; Markov-Switching (<code>ms_arr</code>) Models</a></li>
+  </ul></li>
+  <li><a href="#multi-series-wide-tuning-optuna_tune_multi" id="toc-multi-series-wide-tuning-optuna_tune_multi" class="nav-link" data-scroll-target="#multi-series-wide-tuning-optuna_tune_multi">2. Multi-Series &amp; Wide Tuning (<code>optuna_tune_multi</code>)</a></li>
+  <li><a href="#feature-selection-stepwise-vs.-iterative-optuna-pruning" id="toc-feature-selection-stepwise-vs.-iterative-optuna-pruning" class="nav-link" data-scroll-target="#feature-selection-stepwise-vs.-iterative-optuna-pruning">3. Feature Selection — Stepwise vs.&nbsp;Iterative Optuna Pruning</a>
+  <ul>
+  <li><a href="#greedy-stepwise-selection-forward_feature_selection-backward_feature_selection" id="toc-greedy-stepwise-selection-forward_feature_selection-backward_feature_selection" class="nav-link" data-scroll-target="#greedy-stepwise-selection-forward_feature_selection-backward_feature_selection">Greedy Stepwise Selection (<code>forward_feature_selection</code> &amp; <code>backward_feature_selection</code>)</a></li>
+  <li><a href="#iterative-optuna-pruning-optuna_feature_selection-optuna_feature_selection_multi" id="toc-iterative-optuna-pruning-optuna_feature_selection-optuna_feature_selection_multi" class="nav-link" data-scroll-target="#iterative-optuna-pruning-optuna_feature_selection-optuna_feature_selection_multi">Iterative Optuna Pruning (<code>optuna_feature_selection</code> &amp; <code>optuna_feature_selection_multi</code>)</a>
+  <ul class="collapse">
+  <li><a href="#example-a-boruta-style-shadow-pruning-on-ml_forecaster" id="toc-example-a-boruta-style-shadow-pruning-on-ml_forecaster" class="nav-link" data-scroll-target="#example-a-boruta-style-shadow-pruning-on-ml_forecaster">Example A: Boruta-Style Shadow Pruning on <code>ml_forecaster</code></a></li>
+  <li><a href="#example-b-joint-feature-selection-ridge-tuning-on-ms_arr" id="toc-example-b-joint-feature-selection-ridge-tuning-on-ms_arr" class="nav-link" data-scroll-target="#example-b-joint-feature-selection-ridge-tuning-on-ms_arr">Example B: Joint Feature Selection &amp; Ridge Tuning on <code>ms_arr</code></a></li>
+  <li><a href="#example-c-multi-target-pruning-with-optuna_feature_selection_multi" id="toc-example-c-multi-target-pruning-with-optuna_feature_selection_multi" class="nav-link" data-scroll-target="#example-c-multi-target-pruning-with-optuna_feature_selection_multi">Example C: Multi-Target Pruning with <code>optuna_feature_selection_multi</code></a></li>
+  </ul></li>
+  </ul></li>
+  <li><a href="#evaluation-metrics-reference-peshbeen.metrics" id="toc-evaluation-metrics-reference-peshbeen.metrics" class="nav-link" data-scroll-target="#evaluation-metrics-reference-peshbeen.metrics">4. Evaluation Metrics Reference (<code>peshbeen.metrics</code>)</a></li>
+  </ul>
+<div class="quarto-alternate-formats"><h2>Other Formats</h2><ul><li><a href="tuning_feature_selection.html.md"><i class="bi bi-file-code"></i>CommonMark</a></li></ul></div></nav>
+    </div>
+<!-- main -->
+<main class="content" id="quarto-document-content" tabindex="-1">
+
+<header id="title-block-header" class="quarto-title-block default"><nav class="quarto-page-breadcrumbs quarto-title-breadcrumbs d-none d-lg-block" aria-label="Breadcrumbs"><ol class="breadcrumb"><li class="breadcrumb-item"><a href="../user_guide.html">User Guide</a></li><li class="breadcrumb-item"><a href="../guide/tuning_feature_selection.html">7. Tuning &amp; Feature Selection</a></li></ol></nav>
+<div class="quarto-title">
+<h1 class="title">7. Hyperparameter Tuning &amp; Feature Selection</h1>
+</div>
+
+
+
+<div class="quarto-title-meta">
+
+    
+  
+    
+  </div>
+  
+
+
+</header>
+
+
+<!-- WARNING: THIS FILE WAS AUTOGENERATED! DO NOT EDIT! -->
+<p><code>peshbeen</code> integrates <strong>Optuna</strong> directly with expanding-window time-series cross-validation (<code>SplitTimeSeries</code>) and <strong>fold-matrix caching</strong> so repeated trials sharing preprocessing don’t rebuild lags, Box-Cox, or encodings from scratch:</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 33%">
+<col style="width: 33%">
+<col style="width: 33%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>Function</th>
+<th>Supported Models</th>
+<th>What It Optimizes</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>optuna_tune</code></td>
+<td><code>ml_forecaster</code>, <code>ml_direct_forecaster</code>, <code>ets</code>, <code>arima</code>, <code>ms_arr</code>, <code>glm</code></td>
+<td>Estimator params, <code>lags</code>, <code>lag_transform</code>, <code>box_cox</code>, <code>box_cox_biasadj</code>, <code>ridge</code>, <code>switching_var</code>, etc.</td>
+</tr>
+<tr class="even">
+<td><code>optuna_tune_multi</code></td>
+<td><code>panel_forecaster</code>, <code>ml_multi_forecaster</code>, <code>ml_multi_output_forecaster</code>, <code>var</code>, <code>ms_var</code></td>
+<td>Multi-series CV score across all or subset <code>target_series</code> (with optional <code>transform_back=False</code> for mixed scales)</td>
+</tr>
+<tr class="odd">
+<td><code>optuna_feature_selection</code></td>
+<td><code>ml_forecaster</code>, <code>ml_direct_forecaster</code>, <strong><code>ms_arr</code></strong></td>
+<td>Jointly tunes <code>param_space</code> while pruning exogenous columns, lags &amp; transforms via <strong>Pareto</strong> or <strong>Shadow</strong> voting + <strong>CV-gated rollback</strong></td>
+</tr>
+<tr class="even">
+<td><code>optuna_feature_selection_multi</code></td>
+<td><code>ml_multi_output_forecaster</code>, <code>ml_multi_forecaster</code>, <code>panel_forecaster</code></td>
+<td>Joint hyperparameter tuning + high-dimensional multi-series lag/exog/transform pruning</td>
+</tr>
+<tr class="odd">
+<td><code>forward_feature_selection</code> / <code>backward_feature_selection</code></td>
+<td><code>ml_forecaster</code></td>
+<td>Greedy stepwise lag, exogenous &amp; transform selection (<code>n_jobs=-1</code>)</td>
+</tr>
+</tbody>
+</table>
+<section id="univariate-tuning-with-optuna_tune" class="level2">
+<h2 class="anchored" data-anchor-id="univariate-tuning-with-optuna_tune">1. Univariate Tuning with <code>optuna_tune</code></h2>
+<section id="machine-learning-forecaster-lgbmregressor" class="level3">
+<h3 class="anchored" data-anchor-id="machine-learning-forecaster-lgbmregressor">Machine Learning Forecaster (<code>LGBMRegressor</code>)</h3>
+<p>Pass an unfitted forecaster template and a dictionary of Optuna trial lambdas. <code>optuna_tune</code> returns <code>best_score</code>, <code>best_trial</code>, <code>best_hparams</code>, <code>best_lags</code>, <code>best_transforms</code>, <code>best_transform_objects</code>, <code>other_args</code>, and <code>trials_df</code>.</p>
+<div id="0ad8fde7" class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb1"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> lightgbm <span class="im">import</span> LGBMRegressor</span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.datasets <span class="im">import</span> load_airline_passengers</span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.models <span class="im">import</span> ml_forecaster</span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.transformations <span class="im">import</span> rolling_mean, expanding_mean</span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.model_selection <span class="im">import</span> optuna_tune</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.metrics <span class="im">import</span> MAE, RMSE</span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>pax <span class="op">=</span> load_airline_passengers()</span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>train, test <span class="op">=</span> pax.iloc[:<span class="op">-</span><span class="dv">12</span>], pax.iloc[<span class="op">-</span><span class="dv">12</span>:]</span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a>tr1 <span class="op">=</span> [rolling_mean(<span class="dv">3</span>, <span class="dv">1</span>)]</span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a>tr2 <span class="op">=</span> [rolling_mean(<span class="dv">3</span>, <span class="dv">1</span>), expanding_mean(<span class="dv">1</span>)]</span>
+<span id="cb1-13"><a href="#cb1-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-14"><a href="#cb1-14" aria-hidden="true" tabindex="-1"></a>lgb_tmpl <span class="op">=</span> ml_forecaster(</span>
+<span id="cb1-15"><a href="#cb1-15" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>LGBMRegressor(verbose<span class="op">=-</span><span class="dv">1</span>, random_state<span class="op">=</span><span class="dv">42</span>, n_jobs<span class="op">=</span><span class="dv">1</span>),</span>
+<span id="cb1-16"><a href="#cb1-16" aria-hidden="true" tabindex="-1"></a>    target_col<span class="op">=</span><span class="st">"passengers"</span>,</span>
+<span id="cb1-17"><a href="#cb1-17" aria-hidden="true" tabindex="-1"></a>    lags<span class="op">=</span><span class="dv">12</span>,</span>
+<span id="cb1-18"><a href="#cb1-18" aria-hidden="true" tabindex="-1"></a>    trend<span class="op">=</span><span class="st">"linear"</span>,</span>
+<span id="cb1-19"><a href="#cb1-19" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb1-20"><a href="#cb1-20" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-21"><a href="#cb1-21" aria-hidden="true" tabindex="-1"></a>lgb_space <span class="op">=</span> {</span>
+<span id="cb1-22"><a href="#cb1-22" aria-hidden="true" tabindex="-1"></a>    <span class="st">"learning_rate"</span>: <span class="kw">lambda</span> t: t.suggest_float(<span class="st">"learning_rate"</span>, <span class="fl">0.02</span>, <span class="fl">0.25</span>, log<span class="op">=</span><span class="va">True</span>),</span>
+<span id="cb1-23"><a href="#cb1-23" aria-hidden="true" tabindex="-1"></a>    <span class="st">"num_leaves"</span>: <span class="kw">lambda</span> t: t.suggest_int(<span class="st">"num_leaves"</span>, <span class="dv">8</span>, <span class="dv">32</span>),</span>
+<span id="cb1-24"><a href="#cb1-24" aria-hidden="true" tabindex="-1"></a>    <span class="st">"max_depth"</span>: <span class="kw">lambda</span> t: t.suggest_int(<span class="st">"max_depth"</span>, <span class="dv">2</span>, <span class="dv">6</span>),</span>
+<span id="cb1-25"><a href="#cb1-25" aria-hidden="true" tabindex="-1"></a>    <span class="st">"lags"</span>: <span class="kw">lambda</span> t: t.suggest_categorical(<span class="st">"lags"</span>, [[<span class="dv">1</span>, <span class="dv">2</span>, <span class="dv">12</span>], [<span class="dv">1</span>, <span class="dv">12</span>], [<span class="dv">1</span>, <span class="dv">2</span>, <span class="dv">3</span>, <span class="dv">12</span>]]),</span>
+<span id="cb1-26"><a href="#cb1-26" aria-hidden="true" tabindex="-1"></a>    <span class="st">"lag_transform"</span>: <span class="kw">lambda</span> t: t.suggest_categorical(<span class="st">"lag_transform"</span>, [<span class="va">None</span>, tr1, tr2]),</span>
+<span id="cb1-27"><a href="#cb1-27" aria-hidden="true" tabindex="-1"></a>    <span class="st">"box_cox"</span>: <span class="kw">lambda</span> t: t.suggest_float(<span class="st">"box_cox"</span>, <span class="fl">0.0</span>, <span class="fl">1.5</span>),</span>
+<span id="cb1-28"><a href="#cb1-28" aria-hidden="true" tabindex="-1"></a>    <span class="st">"box_cox_biasadj"</span>: <span class="kw">lambda</span> t: t.suggest_categorical(<span class="st">"box_cox_biasadj"</span>, [<span class="va">True</span>, <span class="va">False</span>]),</span>
+<span id="cb1-29"><a href="#cb1-29" aria-hidden="true" tabindex="-1"></a>}</span>
+<span id="cb1-30"><a href="#cb1-30" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-31"><a href="#cb1-31" aria-hidden="true" tabindex="-1"></a>res <span class="op">=</span> optuna_tune(</span>
+<span id="cb1-32"><a href="#cb1-32" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>lgb_tmpl, df<span class="op">=</span>train, cv_split<span class="op">=</span><span class="dv">3</span>, step_size<span class="op">=</span><span class="dv">6</span>, test_size<span class="op">=</span><span class="dv">12</span>,</span>
+<span id="cb1-33"><a href="#cb1-33" aria-hidden="true" tabindex="-1"></a>    eval_metric<span class="op">=</span>RMSE, eval_num<span class="op">=</span><span class="dv">10</span>, param_space<span class="op">=</span>lgb_space, verbose<span class="op">=</span><span class="va">False</span>,</span>
+<span id="cb1-34"><a href="#cb1-34" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb1-35"><a href="#cb1-35" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Best CV RMSE:"</span>, <span class="bu">round</span>(res[<span class="st">"best_score"</span>], <span class="dv">2</span>))</span>
+<span id="cb1-36"><a href="#cb1-36" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Best hparams:"</span>, res[<span class="st">"best_hparams"</span>])</span>
+<span id="cb1-37"><a href="#cb1-37" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Best lags:"</span>, res[<span class="st">"best_lags"</span>], <span class="st">"| Best transforms:"</span>, res[<span class="st">"best_transforms"</span>], <span class="st">"| Other:"</span>, res[<span class="st">"other_args"</span>])</span>
+<span id="cb1-38"><a href="#cb1-38" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb1-39"><a href="#cb1-39" aria-hidden="true" tabindex="-1"></a>final_lgb <span class="op">=</span> ml_forecaster(</span>
+<span id="cb1-40"><a href="#cb1-40" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>LGBMRegressor(<span class="op">**</span>res[<span class="st">"best_hparams"</span>], verbose<span class="op">=-</span><span class="dv">1</span>, random_state<span class="op">=</span><span class="dv">42</span>, n_jobs<span class="op">=</span><span class="dv">1</span>),</span>
+<span id="cb1-41"><a href="#cb1-41" aria-hidden="true" tabindex="-1"></a>    target_col<span class="op">=</span><span class="st">"passengers"</span>,</span>
+<span id="cb1-42"><a href="#cb1-42" aria-hidden="true" tabindex="-1"></a>    lags<span class="op">=</span>res[<span class="st">"best_lags"</span>],</span>
+<span id="cb1-43"><a href="#cb1-43" aria-hidden="true" tabindex="-1"></a>    lag_transform<span class="op">=</span>res[<span class="st">"best_transform_objects"</span>],</span>
+<span id="cb1-44"><a href="#cb1-44" aria-hidden="true" tabindex="-1"></a>    trend<span class="op">=</span><span class="st">"linear"</span>,</span>
+<span id="cb1-45"><a href="#cb1-45" aria-hidden="true" tabindex="-1"></a>    box_cox<span class="op">=</span>res[<span class="st">"other_args"</span>].get(<span class="st">"box_cox"</span>, <span class="va">False</span>),</span>
+<span id="cb1-46"><a href="#cb1-46" aria-hidden="true" tabindex="-1"></a>    box_cox_biasadj<span class="op">=</span>res[<span class="st">"other_args"</span>].get(<span class="st">"box_cox_biasadj"</span>, <span class="va">False</span>),</span>
+<span id="cb1-47"><a href="#cb1-47" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb1-48"><a href="#cb1-48" aria-hidden="true" tabindex="-1"></a>final_lgb.fit(train)</span>
+<span id="cb1-49"><a href="#cb1-49" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Tuned Test RMSE:"</span>, <span class="bu">round</span>(RMSE(test[<span class="st">"passengers"</span>], final_lgb.forecast(<span class="dv">12</span>)), <span class="dv">2</span>))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Best CV RMSE: 31.92
+Best hparams: {'learning_rate': 0.11004258198239614, 'num_leaves': 8, 'max_depth': 4}
+Best lags: [1, 2, 12] | Best transforms: None | Other: {'box_cox': 0.5813913060959413, 'box_cox_biasadj': False}
+Tuned Test RMSE: 27.9</code></pre>
+</div>
+</div>
+</section>
+<section id="tuning-classical-ets-arima-markov-switching-ms_arr-models" class="level3">
+<h3 class="anchored" data-anchor-id="tuning-classical-ets-arima-markov-switching-ms_arr-models">Tuning Classical (<code>ets</code>, <code>arima</code>) &amp; Markov-Switching (<code>ms_arr</code>) Models</h3>
+<p>The exact same <code>optuna_tune</code> function tunes Rust-backed <code>ets</code>, <code>arima</code>, and <code>ms_arr</code> (e.g., optimizing <code>ridge</code>, <code>switching_var</code>, <code>n_components</code>, and <code>lags</code> on <code>ms_arr</code> with <code>standardize=True</code>).</p>
+<div id="7b71fd16" class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.models <span class="im">import</span> ets, ms_arr</span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.datasets <span class="im">import</span> load_interest_inflation</span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a><span class="co"># A) Tuning Rust ETS</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>ets_res <span class="op">=</span> optuna_tune(</span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>ets(target_col<span class="op">=</span><span class="st">"passengers"</span>),</span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>    df<span class="op">=</span>train, cv_split<span class="op">=</span><span class="dv">3</span>, step_size<span class="op">=</span><span class="dv">6</span>, test_size<span class="op">=</span><span class="dv">12</span>, eval_metric<span class="op">=</span>RMSE, eval_num<span class="op">=</span><span class="dv">10</span>,</span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>    param_space<span class="op">=</span>{</span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>        <span class="st">"trend"</span>: <span class="kw">lambda</span> t: t.suggest_categorical(<span class="st">"trend"</span>, [<span class="st">"add"</span>, <span class="st">"mul"</span>, <span class="va">None</span>]),</span>
+<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a>        <span class="st">"seasonal"</span>: <span class="kw">lambda</span> t: t.suggest_categorical(<span class="st">"seasonal"</span>, [<span class="st">"add"</span>, <span class="st">"mul"</span>]),</span>
+<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a>        <span class="st">"seasonal_periods"</span>: <span class="kw">lambda</span> t: <span class="dv">12</span>,</span>
+<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a>        <span class="st">"damped_trend"</span>: <span class="kw">lambda</span> t: t.suggest_categorical(<span class="st">"damped_trend"</span>, [<span class="va">True</span>, <span class="va">False</span>]),</span>
+<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a>    },</span>
+<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a>    verbose<span class="op">=</span><span class="va">False</span>,</span>
+<span id="cb3-15"><a href="#cb3-15" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb3-16"><a href="#cb3-16" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Best ETS:"</span>, <span class="bu">round</span>(ets_res[<span class="st">"best_score"</span>], <span class="dv">2</span>), ets_res[<span class="st">"best_hparams"</span>], ets_res[<span class="st">"other_args"</span>])</span>
+<span id="cb3-17"><a href="#cb3-17" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb3-18"><a href="#cb3-18" aria-hidden="true" tabindex="-1"></a><span class="co"># B) Tuning Rust MS-ARR (ridge + switching_var + lags)</span></span>
+<span id="cb3-19"><a href="#cb3-19" aria-hidden="true" tabindex="-1"></a>ii <span class="op">=</span> load_interest_inflation()</span>
+<span id="cb3-20"><a href="#cb3-20" aria-hidden="true" tabindex="-1"></a>ii_tr, ii_te <span class="op">=</span> ii.iloc[:<span class="op">-</span><span class="dv">12</span>], ii.iloc[<span class="op">-</span><span class="dv">12</span>:]</span>
+<span id="cb3-21"><a href="#cb3-21" aria-hidden="true" tabindex="-1"></a>ms_res <span class="op">=</span> optuna_tune(</span>
+<span id="cb3-22"><a href="#cb3-22" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>ms_arr(n_components<span class="op">=</span><span class="dv">2</span>, target_col<span class="op">=</span><span class="st">"inflation"</span>, lags<span class="op">=</span><span class="dv">4</span>, standardize<span class="op">=</span><span class="va">True</span>, random_state<span class="op">=</span><span class="dv">42</span>),</span>
+<span id="cb3-23"><a href="#cb3-23" aria-hidden="true" tabindex="-1"></a>    df<span class="op">=</span>ii_tr, cv_split<span class="op">=</span><span class="dv">3</span>, step_size<span class="op">=</span><span class="dv">6</span>, test_size<span class="op">=</span><span class="dv">6</span>, eval_metric<span class="op">=</span>RMSE, eval_num<span class="op">=</span><span class="dv">10</span>,</span>
+<span id="cb3-24"><a href="#cb3-24" aria-hidden="true" tabindex="-1"></a>    param_space<span class="op">=</span>{</span>
+<span id="cb3-25"><a href="#cb3-25" aria-hidden="true" tabindex="-1"></a>        <span class="st">"ridge"</span>: <span class="kw">lambda</span> t: t.suggest_float(<span class="st">"ridge"</span>, <span class="fl">1e-4</span>, <span class="fl">5.0</span>, log<span class="op">=</span><span class="va">True</span>),</span>
+<span id="cb3-26"><a href="#cb3-26" aria-hidden="true" tabindex="-1"></a>        <span class="st">"switching_var"</span>: <span class="kw">lambda</span> t: t.suggest_categorical(<span class="st">"switching_var"</span>, [<span class="va">True</span>, <span class="va">False</span>]),</span>
+<span id="cb3-27"><a href="#cb3-27" aria-hidden="true" tabindex="-1"></a>        <span class="st">"lags"</span>: <span class="kw">lambda</span> t: t.suggest_categorical(<span class="st">"lags"</span>, [[<span class="dv">1</span>, <span class="dv">2</span>], [<span class="dv">1</span>, <span class="dv">2</span>, <span class="dv">4</span>], [<span class="dv">1</span>, <span class="dv">2</span>, <span class="dv">3</span>, <span class="dv">4</span>]]),</span>
+<span id="cb3-28"><a href="#cb3-28" aria-hidden="true" tabindex="-1"></a>    },</span>
+<span id="cb3-29"><a href="#cb3-29" aria-hidden="true" tabindex="-1"></a>    verbose<span class="op">=</span><span class="va">False</span>,</span>
+<span id="cb3-30"><a href="#cb3-30" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb3-31"><a href="#cb3-31" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Best MS-ARR CV RMSE:"</span>, <span class="bu">round</span>(ms_res[<span class="st">"best_score"</span>], <span class="dv">4</span>), ms_res[<span class="st">"best_hparams"</span>], <span class="st">"lags:"</span>, ms_res[<span class="st">"best_lags"</span>])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Best ETS: 25.08 {'trend': 'mul', 'seasonal': 'add', 'damped_trend': True} {}
+Best MS-ARR CV RMSE: 0.0065 {'ridge': 0.013901420350545918, 'switching_var': True} lags: [1, 2, 4]</code></pre>
+</div>
+</div>
+</section>
+</section>
+<section id="multi-series-wide-tuning-optuna_tune_multi" class="level2">
+<h2 class="anchored" data-anchor-id="multi-series-wide-tuning-optuna_tune_multi">2. Multi-Series &amp; Wide Tuning (<code>optuna_tune_multi</code>)</h2>
+<p><code>optuna_tune_multi</code> optimizes either pooled panel forecasters (<code>panel_forecaster</code>, <code>ml_multi_forecaster</code>) or wide multivariate models (<code>var</code>, <code>ms_var</code>, <code>ml_multi_output_forecaster</code>). Use <code>target_series</code> to focus optimization on priority series and <code>transform_back=False</code> when pooling series with very different unit scales.</p>
+<div id="31220d61" class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb5"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.datasets <span class="im">import</span> load_sales</span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.models <span class="im">import</span> panel_forecaster</span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.model_selection <span class="im">import</span> optuna_tune_multi</span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>sales <span class="op">=</span> load_sales()</span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a>sub_items <span class="op">=</span> [<span class="st">"store_01_item_01"</span>, <span class="st">"store_01_item_02"</span>, <span class="st">"store_01_item_03"</span>]</span>
+<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>df_panel <span class="op">=</span> sales[sales[<span class="st">"store_item"</span>].isin(sub_items)].groupby(<span class="st">"store_item"</span>).tail(<span class="dv">120</span>)</span>
+<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a>panel_tmpl <span class="op">=</span> panel_forecaster(</span>
+<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>LGBMRegressor(verbose<span class="op">=-</span><span class="dv">1</span>, random_state<span class="op">=</span><span class="dv">42</span>, n_jobs<span class="op">=</span><span class="dv">1</span>),</span>
+<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a>    id_col<span class="op">=</span><span class="st">"store_item"</span>, target_col<span class="op">=</span><span class="st">"sales"</span>, lags<span class="op">=</span><span class="dv">7</span>,</span>
+<span id="cb5-12"><a href="#cb5-12" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb5-13"><a href="#cb5-13" aria-hidden="true" tabindex="-1"></a>panel_res <span class="op">=</span> optuna_tune_multi(</span>
+<span id="cb5-14"><a href="#cb5-14" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>panel_tmpl, df<span class="op">=</span>df_panel, cv_split<span class="op">=</span><span class="dv">3</span>, test_size<span class="op">=</span><span class="dv">14</span>, step_size<span class="op">=</span><span class="dv">14</span>,</span>
+<span id="cb5-15"><a href="#cb5-15" aria-hidden="true" tabindex="-1"></a>    eval_metric<span class="op">=</span>RMSE, eval_num<span class="op">=</span><span class="dv">6</span>,</span>
+<span id="cb5-16"><a href="#cb5-16" aria-hidden="true" tabindex="-1"></a>    param_space<span class="op">=</span>{</span>
+<span id="cb5-17"><a href="#cb5-17" aria-hidden="true" tabindex="-1"></a>        <span class="st">"learning_rate"</span>: <span class="kw">lambda</span> t: t.suggest_float(<span class="st">"learning_rate"</span>, <span class="fl">0.02</span>, <span class="fl">0.2</span>),</span>
+<span id="cb5-18"><a href="#cb5-18" aria-hidden="true" tabindex="-1"></a>        <span class="st">"num_leaves"</span>: <span class="kw">lambda</span> t: t.suggest_int(<span class="st">"num_leaves"</span>, <span class="dv">8</span>, <span class="dv">32</span>),</span>
+<span id="cb5-19"><a href="#cb5-19" aria-hidden="true" tabindex="-1"></a>        <span class="st">"lags"</span>: <span class="kw">lambda</span> t: t.suggest_categorical(<span class="st">"lags"</span>, [[<span class="dv">1</span>, <span class="dv">7</span>], [<span class="dv">1</span>, <span class="dv">2</span>, <span class="dv">7</span>], [<span class="dv">1</span>, <span class="dv">2</span>, <span class="dv">3</span>, <span class="dv">7</span>]]),</span>
+<span id="cb5-20"><a href="#cb5-20" aria-hidden="true" tabindex="-1"></a>    },</span>
+<span id="cb5-21"><a href="#cb5-21" aria-hidden="true" tabindex="-1"></a>    verbose<span class="op">=</span><span class="va">False</span>,</span>
+<span id="cb5-22"><a href="#cb5-22" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb5-23"><a href="#cb5-23" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Best Panel CV RMSE:"</span>, <span class="bu">round</span>(panel_res[<span class="st">"best_score"</span>], <span class="dv">2</span>), panel_res[<span class="st">"best_hparams"</span>], panel_res[<span class="st">"best_lags"</span>])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Best Panel CV RMSE: 6.97 {'learning_rate': 0.13013352105002832, 'num_leaves': 11} [1, 2, 3, 7]</code></pre>
+</div>
+</div>
+</section>
+<section id="feature-selection-stepwise-vs.-iterative-optuna-pruning" class="level2">
+<h2 class="anchored" data-anchor-id="feature-selection-stepwise-vs.-iterative-optuna-pruning">3. Feature Selection — Stepwise vs.&nbsp;Iterative Optuna Pruning</h2>
+<section id="greedy-stepwise-selection-forward_feature_selection-backward_feature_selection" class="level3">
+<h3 class="anchored" data-anchor-id="greedy-stepwise-selection-forward_feature_selection-backward_feature_selection">Greedy Stepwise Selection (<code>forward_feature_selection</code> &amp; <code>backward_feature_selection</code>)</h3>
+<p>Stepwise selection tests adding or dropping one lag, exogenous column, or transform at a time across parallel CV folds (<code>n_jobs=-1</code>). <em>(Note: <code>forward_feature_selection</code> accepts <code>metric=</code>, while <code>backward_feature_selection</code> accepts <code>metrics=</code>.)</em></p>
+<div id="c5c5512f" class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb7"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> sklearn.linear_model <span class="im">import</span> Ridge</span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.model_selection <span class="im">import</span> forward_feature_selection, backward_feature_selection</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a>fs_base <span class="op">=</span> ml_forecaster(model<span class="op">=</span>Ridge(alpha<span class="op">=</span><span class="fl">1.0</span>), target_col<span class="op">=</span><span class="st">"passengers"</span>, lags<span class="op">=</span><span class="dv">12</span>, difference<span class="op">=</span><span class="dv">1</span>)</span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a>fwd <span class="op">=</span> forward_feature_selection(</span>
+<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>fs_base, df<span class="op">=</span>train, cv_split<span class="op">=</span><span class="dv">3</span>, H<span class="op">=</span><span class="dv">12</span>, step_size<span class="op">=</span><span class="dv">6</span>,</span>
+<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a>    metric<span class="op">=</span>MAE, lags_to_consider<span class="op">=</span><span class="dv">12</span>, n_jobs<span class="op">=-</span><span class="dv">1</span>, verbose<span class="op">=</span><span class="va">False</span>,</span>
+<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a>bwd <span class="op">=</span> backward_feature_selection(</span>
+<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>fs_base, df<span class="op">=</span>train, cv_split<span class="op">=</span><span class="dv">3</span>, H<span class="op">=</span><span class="dv">12</span>, step_size<span class="op">=</span><span class="dv">6</span>,</span>
+<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a>    metrics<span class="op">=</span>MAE, lags_to_consider<span class="op">=</span>[<span class="dv">1</span>, <span class="dv">2</span>, <span class="dv">3</span>, <span class="dv">6</span>, <span class="dv">12</span>], n_jobs<span class="op">=-</span><span class="dv">1</span>, verbose<span class="op">=</span><span class="va">False</span>,</span>
+<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Forward-selected:"</span>, fwd)</span>
+<span id="cb7-15"><a href="#cb7-15" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Backward-selected:"</span>, bwd)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Forward-selected: {'best_lags': [], 'best_exogs': [], 'best_transforms': []}
+Backward-selected: {'best_lags': [3, 6, 12], 'best_exogs': [], 'best_transforms': []}</code></pre>
+</div>
+</div>
+</section>
+<section id="iterative-optuna-pruning-optuna_feature_selection-optuna_feature_selection_multi" class="level3">
+<h3 class="anchored" data-anchor-id="iterative-optuna-pruning-optuna_feature_selection-optuna_feature_selection_multi">Iterative Optuna Pruning (<code>optuna_feature_selection</code> &amp; <code>optuna_feature_selection_multi</code>)</h3>
+<p>Unlike greedy stepwise loops, <code>optuna_feature_selection</code> (supporting <code>ml_forecaster</code>, <code>ml_direct_forecaster</code>, and <strong><code>ms_arr</code></strong>) and <code>optuna_feature_selection_multi</code> (supporting <code>ml_multi_output_forecaster</code>, <code>ml_multi_forecaster</code>, and <code>panel_forecaster</code>) optimize <strong>hyperparameters and features together</strong>:</p>
+<ol type="1">
+<li><strong>Round-based voting:</strong> Every <code>prune_interval</code> trials (starting after <code>prune_start</code>), the top <code>top_k</code> lowest-error trials vote on features using fold-averaged importances (with automatic permutation fallback when <code>importance_method="auto"</code>).</li>
+<li><strong>Two pruning modes:</strong>
+<ul>
+<li><code>pruning_mode="pareto"</code>: Retains the minimal feature subset reaching <code>importance_threshold</code> cumulative normalized importance across <code>consensus</code> of <code>top_k</code> trials, bounded by <code>max_drop_ratio</code> and <code>min_importance_ratio</code>.</li>
+<li><code>pruning_mode="shadow"</code> (<strong>Boruta-style</strong>): Injects <code>n_shadow</code> permuted random noise probes inside each training fold (zero test leakage) and prunes real features that fail to beat <code>shadow_agg</code> (e.g., <code>"max"</code> shadow importance).</li>
+</ul></li>
+<li><strong>CV-gated <code>rollback</code> + <code>patience</code>:</strong> If a pruning step worsens CV score beyond <code>degradation_tol</code>, the feature set rolls back to the last accepted checkpoint, halves drop aggressiveness, and retries up to <code>patience</code> times before freezing the winning feature set.</li>
+</ol>
+<section id="example-a-boruta-style-shadow-pruning-on-ml_forecaster" class="level4">
+<h4 class="anchored" data-anchor-id="example-a-boruta-style-shadow-pruning-on-ml_forecaster">Example A: Boruta-Style Shadow Pruning on <code>ml_forecaster</code></h4>
+<div id="d8ec0357" class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb9"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> sklearn.preprocessing <span class="im">import</span> OneHotEncoder</span>
+<span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.datasets <span class="im">import</span> load_macrodata</span>
+<span id="cb9-3"><a href="#cb9-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.model_selection <span class="im">import</span> optuna_feature_selection</span>
+<span id="cb9-4"><a href="#cb9-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-5"><a href="#cb9-5" aria-hidden="true" tabindex="-1"></a>macro <span class="op">=</span> load_macrodata().copy()</span>
+<span id="cb9-6"><a href="#cb9-6" aria-hidden="true" tabindex="-1"></a>macro[<span class="st">"quarter"</span>] <span class="op">=</span> macro.index.quarter</span>
+<span id="cb9-7"><a href="#cb9-7" aria-hidden="true" tabindex="-1"></a>train_macro <span class="op">=</span> macro.iloc[:<span class="op">-</span><span class="dv">12</span>]</span>
+<span id="cb9-8"><a href="#cb9-8" aria-hidden="true" tabindex="-1"></a>exog_candidates <span class="op">=</span> [c <span class="cf">for</span> c <span class="kw">in</span> macro.columns <span class="cf">if</span> c <span class="kw">not</span> <span class="kw">in</span> (<span class="st">"unemp"</span>, <span class="st">"quarter"</span>)]</span>
+<span id="cb9-9"><a href="#cb9-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-10"><a href="#cb9-10" aria-hidden="true" tabindex="-1"></a>ohe_q <span class="op">=</span> OneHotEncoder(drop<span class="op">=</span><span class="st">"first"</span>, sparse_output<span class="op">=</span><span class="va">False</span>, handle_unknown<span class="op">=</span><span class="st">"ignore"</span>)</span>
+<span id="cb9-11"><a href="#cb9-11" aria-hidden="true" tabindex="-1"></a>fs_template <span class="op">=</span> ml_forecaster(</span>
+<span id="cb9-12"><a href="#cb9-12" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>LGBMRegressor(verbose<span class="op">=-</span><span class="dv">1</span>, random_state<span class="op">=</span><span class="dv">42</span>, n_jobs<span class="op">=</span><span class="dv">1</span>),</span>
+<span id="cb9-13"><a href="#cb9-13" aria-hidden="true" tabindex="-1"></a>    target_col<span class="op">=</span><span class="st">"unemp"</span>,</span>
+<span id="cb9-14"><a href="#cb9-14" aria-hidden="true" tabindex="-1"></a>    lags<span class="op">=</span><span class="dv">8</span>,</span>
+<span id="cb9-15"><a href="#cb9-15" aria-hidden="true" tabindex="-1"></a>    lag_transform<span class="op">=</span>[rolling_mean(<span class="dv">4</span>, <span class="dv">1</span>), expanding_mean(<span class="dv">1</span>)],</span>
+<span id="cb9-16"><a href="#cb9-16" aria-hidden="true" tabindex="-1"></a>    cat_variables<span class="op">=</span>[<span class="st">"quarter"</span>],</span>
+<span id="cb9-17"><a href="#cb9-17" aria-hidden="true" tabindex="-1"></a>    categorical_encoder<span class="op">=</span>ohe_q,</span>
+<span id="cb9-18"><a href="#cb9-18" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb9-19"><a href="#cb9-19" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-20"><a href="#cb9-20" aria-hidden="true" tabindex="-1"></a>fs_res <span class="op">=</span> optuna_feature_selection(</span>
+<span id="cb9-21"><a href="#cb9-21" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>fs_template, df<span class="op">=</span>train_macro, cv_split<span class="op">=</span><span class="dv">4</span>, test_size<span class="op">=</span><span class="dv">4</span>, eval_metric<span class="op">=</span>RMSE,</span>
+<span id="cb9-22"><a href="#cb9-22" aria-hidden="true" tabindex="-1"></a>    param_space<span class="op">=</span>{</span>
+<span id="cb9-23"><a href="#cb9-23" aria-hidden="true" tabindex="-1"></a>        <span class="st">"learning_rate"</span>: <span class="kw">lambda</span> t: t.suggest_float(<span class="st">"learning_rate"</span>, <span class="fl">0.02</span>, <span class="fl">0.2</span>),</span>
+<span id="cb9-24"><a href="#cb9-24" aria-hidden="true" tabindex="-1"></a>        <span class="st">"num_leaves"</span>: <span class="kw">lambda</span> t: t.suggest_int(<span class="st">"num_leaves"</span>, <span class="dv">6</span>, <span class="dv">24</span>),</span>
+<span id="cb9-25"><a href="#cb9-25" aria-hidden="true" tabindex="-1"></a>        <span class="st">"min_data_in_leaf"</span>: <span class="kw">lambda</span> t: t.suggest_int(<span class="st">"min_data_in_leaf"</span>, <span class="dv">3</span>, <span class="dv">12</span>),</span>
+<span id="cb9-26"><a href="#cb9-26" aria-hidden="true" tabindex="-1"></a>    },</span>
+<span id="cb9-27"><a href="#cb9-27" aria-hidden="true" tabindex="-1"></a>    eval_num<span class="op">=</span><span class="dv">14</span>, warm_up_steps<span class="op">=</span><span class="dv">2</span>, startup_trials<span class="op">=</span><span class="dv">4</span>,</span>
+<span id="cb9-28"><a href="#cb9-28" aria-hidden="true" tabindex="-1"></a>    candidate_exog<span class="op">=</span>exog_candidates, select_lags<span class="op">=</span><span class="va">True</span>, select_transforms<span class="op">=</span><span class="va">True</span>,</span>
+<span id="cb9-29"><a href="#cb9-29" aria-hidden="true" tabindex="-1"></a>    permanent_features<span class="op">=</span>[<span class="st">"quarter"</span>],</span>
+<span id="cb9-30"><a href="#cb9-30" aria-hidden="true" tabindex="-1"></a>    pruning_mode<span class="op">=</span><span class="st">"shadow"</span>, n_shadow<span class="op">=</span><span class="dv">3</span>, shadow_agg<span class="op">=</span><span class="st">"max"</span>,</span>
+<span id="cb9-31"><a href="#cb9-31" aria-hidden="true" tabindex="-1"></a>    top_k<span class="op">=</span><span class="dv">4</span>, prune_start<span class="op">=</span><span class="dv">5</span>, prune_interval<span class="op">=</span><span class="dv">4</span>, min_features<span class="op">=</span><span class="dv">3</span>,</span>
+<span id="cb9-32"><a href="#cb9-32" aria-hidden="true" tabindex="-1"></a>    rollback<span class="op">=</span><span class="va">True</span>, patience<span class="op">=</span><span class="dv">2</span>, verbose<span class="op">=</span><span class="va">False</span>,</span>
+<span id="cb9-33"><a href="#cb9-33" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb9-34"><a href="#cb9-34" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb9-35"><a href="#cb9-35" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Best CV RMSE: </span><span class="sc">{</span>fs_res[<span class="st">'best_score'</span>]<span class="sc">:.4f}</span><span class="ss"> (trial </span><span class="sc">{</span>fs_res[<span class="st">'best_trial'</span>]<span class="sc">}</span><span class="ss">)"</span>)</span>
+<span id="cb9-36"><a href="#cb9-36" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Best lags:"</span>, fs_res[<span class="st">"best_lags"</span>], <span class="st">"| Best exogs:"</span>, fs_res[<span class="st">"best_exogs"</span>], <span class="st">"| Best transforms:"</span>, fs_res[<span class="st">"best_transforms"</span>])</span>
+<span id="cb9-37"><a href="#cb9-37" aria-hidden="true" tabindex="-1"></a>display(fs_res[<span class="st">"pruning_history"</span>][[<span class="st">"round"</span>, <span class="st">"status"</span>, <span class="st">"best_round_score"</span>, <span class="st">"n_before"</span>, <span class="st">"n_after"</span>, <span class="st">"n_pruned"</span>]])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Best CV RMSE: 0.2549 (trial 12)
+Best lags: [1, 2, 3, 4, 5, 6, 7, 8] | Best exogs: ['realgdp', 'realcons', 'realinv', 'realgovt', 'cpi', 'tbilrate', 'infl', 'realint'] | Best transforms: ['rolling_mean_4_1', 'expanding_mean_1']</code></pre>
+</div>
+<div class="cell-output cell-output-display">
+<div>
+
+
+<table class="dataframe caption-top table table-sm table-striped small" data-border="1">
+<thead>
+<tr class="header">
+<th data-quarto-table-cell-role="th"></th>
+<th data-quarto-table-cell-role="th">round</th>
+<th data-quarto-table-cell-role="th">status</th>
+<th data-quarto-table-cell-role="th">best_round_score</th>
+<th data-quarto-table-cell-role="th">n_before</th>
+<th data-quarto-table-cell-role="th">n_after</th>
+<th data-quarto-table-cell-role="th">n_pruned</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<th data-quarto-table-cell-role="th">0</th>
+<td>0</td>
+<td>baseline</td>
+<td>0.326341</td>
+<td>21</td>
+<td>15</td>
+<td>6</td>
+</tr>
+<tr class="even">
+<th data-quarto-table-cell-role="th">1</th>
+<td>1</td>
+<td>rolled_back_retry</td>
+<td>0.364356</td>
+<td>15</td>
+<td>18</td>
+<td>3</td>
+</tr>
+<tr class="odd">
+<th data-quarto-table-cell-role="th">2</th>
+<td>2</td>
+<td>accepted</td>
+<td>0.254890</td>
+<td>18</td>
+<td>13</td>
+<td>5</td>
+</tr>
+</tbody>
+</table>
+
+</div>
+</div>
+</div>
+</section>
+<section id="example-b-joint-feature-selection-ridge-tuning-on-ms_arr" class="level4">
+<h4 class="anchored" data-anchor-id="example-b-joint-feature-selection-ridge-tuning-on-ms_arr">Example B: Joint Feature Selection &amp; Ridge Tuning on <code>ms_arr</code></h4>
+<p>Because <code>ms_arr(..., standardize=True)</code> supports <code>optuna_feature_selection</code>, you can simultaneously tune regime ridge regularization and prune noisy lags or macro exogenous drivers:</p>
+<div id="de4e38e1" class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb11"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb11-1"><a href="#cb11-1" aria-hidden="true" tabindex="-1"></a>ms_fs_tmpl <span class="op">=</span> ms_arr(n_components<span class="op">=</span><span class="dv">2</span>, target_col<span class="op">=</span><span class="st">"unemp"</span>, lags<span class="op">=</span><span class="dv">4</span>, standardize<span class="op">=</span><span class="va">True</span>, ridge<span class="op">=</span><span class="fl">0.5</span>, random_state<span class="op">=</span><span class="dv">42</span>)</span>
+<span id="cb11-2"><a href="#cb11-2" aria-hidden="true" tabindex="-1"></a>ms_fs_res <span class="op">=</span> optuna_feature_selection(</span>
+<span id="cb11-3"><a href="#cb11-3" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>ms_fs_tmpl,</span>
+<span id="cb11-4"><a href="#cb11-4" aria-hidden="true" tabindex="-1"></a>    df<span class="op">=</span>train_macro,</span>
+<span id="cb11-5"><a href="#cb11-5" aria-hidden="true" tabindex="-1"></a>    cv_split<span class="op">=</span><span class="dv">3</span>, test_size<span class="op">=</span><span class="dv">4</span>, eval_metric<span class="op">=</span>RMSE,</span>
+<span id="cb11-6"><a href="#cb11-6" aria-hidden="true" tabindex="-1"></a>    param_space<span class="op">=</span>{<span class="st">"ridge"</span>: <span class="kw">lambda</span> t: t.suggest_float(<span class="st">"ridge"</span>, <span class="fl">1e-3</span>, <span class="fl">10.0</span>, log<span class="op">=</span><span class="va">True</span>)},</span>
+<span id="cb11-7"><a href="#cb11-7" aria-hidden="true" tabindex="-1"></a>    eval_num<span class="op">=</span><span class="dv">10</span>, warm_up_steps<span class="op">=</span><span class="dv">2</span>, startup_trials<span class="op">=</span><span class="dv">4</span>,</span>
+<span id="cb11-8"><a href="#cb11-8" aria-hidden="true" tabindex="-1"></a>    candidate_exog<span class="op">=</span>[<span class="st">"realgdp"</span>, <span class="st">"cpi"</span>, <span class="st">"tbilrate"</span>, <span class="st">"infl"</span>, <span class="st">"m1"</span>],</span>
+<span id="cb11-9"><a href="#cb11-9" aria-hidden="true" tabindex="-1"></a>    select_lags<span class="op">=</span><span class="va">True</span>, pruning_mode<span class="op">=</span><span class="st">"shadow"</span>, n_shadow<span class="op">=</span><span class="dv">3</span>,</span>
+<span id="cb11-10"><a href="#cb11-10" aria-hidden="true" tabindex="-1"></a>    top_k<span class="op">=</span><span class="dv">3</span>, prune_start<span class="op">=</span><span class="dv">4</span>, prune_interval<span class="op">=</span><span class="dv">3</span>, min_features<span class="op">=</span><span class="dv">2</span>, verbose<span class="op">=</span><span class="va">False</span>,</span>
+<span id="cb11-11"><a href="#cb11-11" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb11-12"><a href="#cb11-12" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"MS-ARR Best CV RMSE: </span><span class="sc">{</span>ms_fs_res[<span class="st">'best_score'</span>]<span class="sc">:.4f}</span><span class="ss"> | ridge=</span><span class="sc">{</span>ms_fs_res[<span class="st">'best_hparams'</span>][<span class="st">'ridge'</span>]<span class="sc">:.4f}</span><span class="ss">"</span>)</span>
+<span id="cb11-13"><a href="#cb11-13" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Surviving lags:"</span>, ms_fs_res[<span class="st">"best_lags"</span>], <span class="st">"| Surviving exogs:"</span>, ms_fs_res[<span class="st">"best_exogs"</span>])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>MS-ARR Best CV RMSE: 0.2423 | ridge=0.0315
+Surviving lags: [1, 2, 3, 4] | Surviving exogs: ['realgdp', 'cpi', 'm1', 'tbilrate', 'infl']</code></pre>
+</div>
+</div>
+</section>
+<section id="example-c-multi-target-pruning-with-optuna_feature_selection_multi" class="level4">
+<h4 class="anchored" data-anchor-id="example-c-multi-target-pruning-with-optuna_feature_selection_multi">Example C: Multi-Target Pruning with <code>optuna_feature_selection_multi</code></h4>
+<p>For wide multi-output or long panel models, <code>optuna_feature_selection_multi</code> prunes per-series lags, transforms, and exogenous columns jointly:</p>
+<div id="58fb9696" class="cell">
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb13"><pre class="sourceCode python code-with-copy"><code class="sourceCode python"><span id="cb13-1"><a href="#cb13-1" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.models <span class="im">import</span> ml_multi_output_forecaster</span>
+<span id="cb13-2"><a href="#cb13-2" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> peshbeen.model_selection <span class="im">import</span> optuna_feature_selection_multi</span>
+<span id="cb13-3"><a href="#cb13-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb13-4"><a href="#cb13-4" aria-hidden="true" tabindex="-1"></a>mo_tmpl <span class="op">=</span> ml_multi_output_forecaster(</span>
+<span id="cb13-5"><a href="#cb13-5" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>LGBMRegressor(n_estimators<span class="op">=</span><span class="dv">40</span>, verbose<span class="op">=-</span><span class="dv">1</span>, random_state<span class="op">=</span><span class="dv">42</span>, n_jobs<span class="op">=</span><span class="dv">1</span>),</span>
+<span id="cb13-6"><a href="#cb13-6" aria-hidden="true" tabindex="-1"></a>    target_cols<span class="op">=</span>[<span class="st">"unemp"</span>, <span class="st">"infl"</span>],</span>
+<span id="cb13-7"><a href="#cb13-7" aria-hidden="true" tabindex="-1"></a>    lags<span class="op">=</span><span class="dv">4</span>,</span>
+<span id="cb13-8"><a href="#cb13-8" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb13-9"><a href="#cb13-9" aria-hidden="true" tabindex="-1"></a>mo_fs <span class="op">=</span> optuna_feature_selection_multi(</span>
+<span id="cb13-10"><a href="#cb13-10" aria-hidden="true" tabindex="-1"></a>    model<span class="op">=</span>mo_tmpl,</span>
+<span id="cb13-11"><a href="#cb13-11" aria-hidden="true" tabindex="-1"></a>    df<span class="op">=</span>train_macro[[<span class="st">"unemp"</span>, <span class="st">"infl"</span>, <span class="st">"realgdp"</span>, <span class="st">"cpi"</span>, <span class="st">"tbilrate"</span>, <span class="st">"m1"</span>]],</span>
+<span id="cb13-12"><a href="#cb13-12" aria-hidden="true" tabindex="-1"></a>    cv_split<span class="op">=</span><span class="dv">3</span>, test_size<span class="op">=</span><span class="dv">4</span>, eval_metric<span class="op">=</span>RMSE,</span>
+<span id="cb13-13"><a href="#cb13-13" aria-hidden="true" tabindex="-1"></a>    param_space<span class="op">=</span>{</span>
+<span id="cb13-14"><a href="#cb13-14" aria-hidden="true" tabindex="-1"></a>        <span class="st">"learning_rate"</span>: <span class="kw">lambda</span> t: t.suggest_float(<span class="st">"learning_rate"</span>, <span class="fl">0.02</span>, <span class="fl">0.2</span>),</span>
+<span id="cb13-15"><a href="#cb13-15" aria-hidden="true" tabindex="-1"></a>        <span class="st">"num_leaves"</span>: <span class="kw">lambda</span> t: t.suggest_int(<span class="st">"num_leaves"</span>, <span class="dv">6</span>, <span class="dv">20</span>),</span>
+<span id="cb13-16"><a href="#cb13-16" aria-hidden="true" tabindex="-1"></a>    },</span>
+<span id="cb13-17"><a href="#cb13-17" aria-hidden="true" tabindex="-1"></a>    eval_num<span class="op">=</span><span class="dv">10</span>, warm_up_steps<span class="op">=</span><span class="dv">2</span>, startup_trials<span class="op">=</span><span class="dv">4</span>,</span>
+<span id="cb13-18"><a href="#cb13-18" aria-hidden="true" tabindex="-1"></a>    candidate_exog<span class="op">=</span>[<span class="st">"realgdp"</span>, <span class="st">"cpi"</span>, <span class="st">"tbilrate"</span>, <span class="st">"m1"</span>],</span>
+<span id="cb13-19"><a href="#cb13-19" aria-hidden="true" tabindex="-1"></a>    select_lags<span class="op">=</span><span class="va">True</span>, pruning_mode<span class="op">=</span><span class="st">"pareto"</span>,</span>
+<span id="cb13-20"><a href="#cb13-20" aria-hidden="true" tabindex="-1"></a>    top_k<span class="op">=</span><span class="dv">3</span>, prune_start<span class="op">=</span><span class="dv">4</span>, prune_interval<span class="op">=</span><span class="dv">3</span>, min_features<span class="op">=</span><span class="dv">2</span>, verbose<span class="op">=</span><span class="va">False</span>,</span>
+<span id="cb13-21"><a href="#cb13-21" aria-hidden="true" tabindex="-1"></a>)</span>
+<span id="cb13-22"><a href="#cb13-22" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="ss">f"Multi-output Best CV RMSE: </span><span class="sc">{</span>mo_fs[<span class="st">'best_score'</span>]<span class="sc">:.4f}</span><span class="ss">"</span>)</span>
+<span id="cb13-23"><a href="#cb13-23" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Best per-target lags:"</span>, mo_fs[<span class="st">"best_lags"</span>])</span>
+<span id="cb13-24"><a href="#cb13-24" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">"Best exogs:"</span>, mo_fs[<span class="st">"best_exogs"</span>])</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="cell-output cell-output-stdout">
+<pre><code>Multi-output Best CV RMSE: 1.5641
+Best per-target lags: {'unemp': [1, 2, 3, 4], 'infl': [1, 2, 3, 4]}
+Best exogs: ['realgdp', 'cpi', 'tbilrate']</code></pre>
+</div>
+</div>
+</section>
+</section>
+</section>
+<section id="evaluation-metrics-reference-peshbeen.metrics" class="level2">
+<h2 class="anchored" data-anchor-id="evaluation-metrics-reference-peshbeen.metrics">4. Evaluation Metrics Reference (<code>peshbeen.metrics</code>)</h2>
+<p>All metrics are accelerated in Rust. Note the signature distinction:</p>
+<ul>
+<li><strong>Two-argument metrics <code>metric(y_true, y_pred)</code>:</strong> <code>MAE</code>, <code>MSE</code>, <code>RMSE</code>, <code>MAPE</code>, <code>SMAPE</code>, <code>WMAPE</code>, <code>CFE</code> (signed cumulative bias), <code>CFE_ABS</code>.</li>
+<li><strong>Three-argument scaled metrics <code>metric(y_true, y_pred, y_train)</code>:</strong> <code>MASE</code>, <code>RMSSE</code>, <code>SRMSE</code> (pass <code>y_train</code> directly when calling standalone; <code>.cross_validate()</code> and <code>optuna_*</code> supply <code>y_train</code> automatically).</li>
+</ul>
+
+
+</section>
+
+</main> <!-- /main -->
+<script id="quarto-html-after-body" type="application/javascript">
+  window.document.addEventListener("DOMContentLoaded", function (event) {
+    const icon = "";
+    const anchorJS = new window.AnchorJS();
+    anchorJS.options = {
+      placement: 'right',
+      icon: icon
+    };
+    anchorJS.add('.anchored');
+    const isCodeAnnotation = (el) => {
+      for (const clz of el.classList) {
+        if (clz.startsWith('code-annotation-')) {                     
+          return true;
+        }
+      }
+      return false;
+    }
+    const onCopySuccess = function(e) {
+      // button target
+      const button = e.trigger;
+      // don't keep focus
+      button.blur();
+      // flash "checked"
+      button.classList.add('code-copy-button-checked');
+      var currentTitle = button.getAttribute("title");
+      button.setAttribute("title", "Copied!");
+      let tooltip;
+      if (window.bootstrap) {
+        button.setAttribute("data-bs-toggle", "tooltip");
+        button.setAttribute("data-bs-placement", "left");
+        button.setAttribute("data-bs-title", "Copied!");
+        tooltip = new bootstrap.Tooltip(button, 
+          { trigger: "manual", 
+            customClass: "code-copy-button-tooltip",
+            offset: [0, -8]});
+        tooltip.show();    
+      }
+      setTimeout(function() {
+        if (tooltip) {
+          tooltip.hide();
+          button.removeAttribute("data-bs-title");
+          button.removeAttribute("data-bs-toggle");
+          button.removeAttribute("data-bs-placement");
+        }
+        button.setAttribute("title", currentTitle);
+        button.classList.remove('code-copy-button-checked');
+      }, 1000);
+      // clear code selection
+      e.clearSelection();
+    }
+    const getTextToCopy = function(trigger) {
+      const outerScaffold = trigger.parentElement.cloneNode(true);
+      const codeEl = outerScaffold.querySelector('code');
+      for (const childEl of codeEl.children) {
+        if (isCodeAnnotation(childEl)) {
+          childEl.remove();
+        }
+      }
+      return codeEl.innerText;
+    }
+    const clipboard = new window.ClipboardJS('.code-copy-button:not([data-in-quarto-modal])', {
+      text: getTextToCopy
+    });
+    clipboard.on('success', onCopySuccess);
+    if (window.document.getElementById('quarto-embedded-source-code-modal')) {
+      const clipboardModal = new window.ClipboardJS('.code-copy-button[data-in-quarto-modal]', {
+        text: getTextToCopy,
+        container: window.document.getElementById('quarto-embedded-source-code-modal')
+      });
+      clipboardModal.on('success', onCopySuccess);
+    }
+      var localhostRegex = new RegExp(/^(?:http|https):\/\/localhost\:?[0-9]*\//);
+      var mailtoRegex = new RegExp(/^mailto:/);
+        var filterRegex = new RegExp("https:\/\/mustafaslanCoto\.github\.io\/peshbeen");
+      var isInternal = (href) => {
+          return filterRegex.test(href) || localhostRegex.test(href) || mailtoRegex.test(href);
+      }
+      // Inspect non-navigation links and adorn them if external
+      window.quartoDecorateExternalLinks = function (root) {
+     var links = (root || window.document).querySelectorAll('a[href]:not(.nav-link):not(.navbar-brand):not(.toc-action):not(.sidebar-link):not(.sidebar-item-toggle):not(.pagination-link):not(.no-external):not([aria-hidden]):not(.dropdown-item):not(.quarto-navigation-tool):not(.about-link)');
+      for (var i=0; i<links.length; i++) {
+        const link = links[i];
+        if (!isInternal(link.href)) {
+          // undo the damage that might have been done by quarto-nav.js in the case of
+          // links that we want to consider external
+          if (link.dataset.originalHref !== undefined) {
+            link.href = link.dataset.originalHref;
+          }
+          if (!link.classList.contains('no-external-icon')) {
+          }
+        }
+      }
+      };
+      window.quartoDecorateExternalLinks(window.document);
+    // Esc closes the popup (WCAG 1.4.13) and focus leaving both trigger and
+    // popup closes it (WCAG 2.4.11); tippy handles neither for interactive popups.
+    const hideOnEscAndFocusOut = {
+      name: 'hideOnEscAndFocusOut',
+      defaultValue: true,
+      fn(instance) {
+        const dismiss = () => {
+          // A show scheduled by the trigger delay would otherwise reopen it
+          instance.clearDelayTimeouts();
+          instance.hide();
+        };
+        const onKeyDown = (event) => {
+          if (event.key !== 'Escape') {
+            return;
+          }
+          // Keep Esc from also reaching page handlers (e.g. reveal.js overview),
+          // except an open reveal.js slide menu, which Esc should close too.
+          // The menu handles keys only when its keyboard option is on.
+          const menuHandlesEsc = window.Reveal?.getPlugin?.('menu')?.isOpen() &&
+            window.Reveal.getConfig().menu?.keyboard !== false;
+          if (!menuHandlesEsc) {
+            event.stopPropagation();
+          }
+          if (instance.popper.contains(window.document.activeElement)) {
+            // Disabled while refocusing so the focus trigger does not reopen it
+            instance.disable();
+            instance.reference.focus();
+            instance.enable();
+          }
+          dismiss();
+        };
+        const onFocusOut = (event) => {
+          const target = event.relatedTarget;
+          if (target && !instance.reference.contains(target) &&
+              !instance.popper.contains(target)) {
+            dismiss();
+          }
+        };
+        // On the trigger too: a click trigger (code-annotations: select) has no
+        // blur handling. Attached for the instance's lifetime so leaving the
+        // trigger also cancels a show still pending on the trigger delay.
+        instance.reference.addEventListener('focusout', onFocusOut);
+        return {
+          onShow() {
+            window.document.addEventListener('keydown', onKeyDown, true);
+            instance.popper.addEventListener('focusout', onFocusOut);
+          },
+          onHide() {
+            window.document.removeEventListener('keydown', onKeyDown, true);
+            instance.popper.removeEventListener('focusout', onFocusOut);
+          },
+          onDestroy() {
+            instance.reference.removeEventListener('focusout', onFocusOut);
+          },
+        };
+      },
+    };
+    function tippyHover(el, contentFn, onTriggerFn, onUntriggerFn) {
+      const config = {
+        allowHTML: true,
+        maxWidth: 500,
+        delay: 100,
+        arrow: false,
+        appendTo: function(el) {
+            return el.parentElement;
+        },
+        interactive: true,
+        interactiveBorder: 10,
+        theme: 'quarto',
+        placement: 'bottom-start',
+        plugins: [hideOnEscAndFocusOut],
+      };
+      if (contentFn) {
+        config.content = contentFn;
+      }
+      if (onTriggerFn) {
+        config.onTrigger = onTriggerFn;
+      }
+      if (onUntriggerFn) {
+        config.onUntrigger = onUntriggerFn;
+      }
+      window.tippy(el, config); 
+    }
+    const noterefs = window.document.querySelectorAll('a[role="doc-noteref"]');
+    for (var i=0; i<noterefs.length; i++) {
+      const ref = noterefs[i];
+      tippyHover(ref, function() {
+        // use id or data attribute instead here
+        let href = ref.getAttribute('data-footnote-href') || ref.getAttribute('href');
+        try { href = new URL(href).hash; } catch {}
+        const id = href.replace(/^#\/?/, "");
+        const note = window.document.getElementById(id);
+        if (note) {
+          return note.innerHTML;
+        } else {
+          return "";
+        }
+      });
+    }
+    const xrefs = window.document.querySelectorAll('a.quarto-xref');
+    const processXRef = (id, note) => {
+      // Strip column container classes
+      const stripColumnClz = (el) => {
+        el.classList.remove("page-full", "page-columns");
+        if (el.children) {
+          for (const child of el.children) {
+            stripColumnClz(child);
+          }
+        }
+      }
+      stripColumnClz(note)
+      if (id === null || id.startsWith('sec-')) {
+        // Special case sections, only their first couple elements
+        const container = document.createElement("div");
+        if (note.children && note.children.length > 2) {
+          container.appendChild(note.children[0].cloneNode(true));
+          for (let i = 1; i < note.children.length; i++) {
+            const child = note.children[i];
+            if (child.tagName === "P" && child.innerText === "") {
+              continue;
+            } else {
+              container.appendChild(child.cloneNode(true));
+              break;
+            }
+          }
+          if (window.Quarto?.typesetMath) {
+            window.Quarto.typesetMath(container);
+          }
+          return container.innerHTML
+        } else {
+          if (window.Quarto?.typesetMath) {
+            window.Quarto.typesetMath(note);
+          }
+          return note.innerHTML;
+        }
+      } else {
+        // Remove any anchor links if they are present
+        const anchorLink = note.querySelector('a.anchorjs-link');
+        if (anchorLink) {
+          anchorLink.remove();
+        }
+        if (window.Quarto?.typesetMath) {
+          window.Quarto.typesetMath(note);
+        }
+        if (note.classList.contains("callout")) {
+          return note.outerHTML;
+        } else {
+          return note.innerHTML;
+        }
+      }
+    }
+    for (var i=0; i<xrefs.length; i++) {
+      const xref = xrefs[i];
+      tippyHover(xref, undefined, function(instance) {
+        instance.disable();
+        let url = xref.getAttribute('href');
+        let hash = undefined; 
+        if (url.startsWith('#')) {
+          hash = url;
+        } else {
+          try { hash = new URL(url).hash; } catch {}
+        }
+        if (hash) {
+          const id = hash.replace(/^#\/?/, "");
+          const note = window.document.getElementById(id);
+          if (note !== null) {
+            try {
+              const html = processXRef(id, note.cloneNode(true));
+              instance.setContent(html);
+            } finally {
+              instance.enable();
+              instance.show();
+            }
+          } else {
+            // See if we can fetch this
+            fetch(url.split('#')[0])
+            .then(res => res.text())
+            .then(html => {
+              const parser = new DOMParser();
+              const htmlDoc = parser.parseFromString(html, "text/html");
+              const note = htmlDoc.getElementById(id);
+              if (note !== null) {
+                const html = processXRef(id, note);
+                instance.setContent(html);
+              } 
+            }).finally(() => {
+              instance.enable();
+              instance.show();
+            });
+          }
+        } else {
+          // See if we can fetch a full url (with no hash to target)
+          // This is a special case and we should probably do some content thinning / targeting
+          fetch(url)
+          .then(res => res.text())
+          .then(html => {
+            const parser = new DOMParser();
+            const htmlDoc = parser.parseFromString(html, "text/html");
+            const note = htmlDoc.querySelector('main.content');
+            if (note !== null) {
+              // This should only happen for chapter cross references
+              // (since there is no id in the URL)
+              // remove the first header
+              if (note.children.length > 0 && note.children[0].tagName === "HEADER") {
+                note.children[0].remove();
+              }
+              const html = processXRef(null, note);
+              instance.setContent(html);
+            } 
+          }).finally(() => {
+            instance.enable();
+            instance.show();
+          });
+        }
+      }, function(instance) {
+      });
+    }
+        let selectedAnnoteEl;
+        const selectorForAnnotation = ( cell, annotation) => {
+          let cellAttr = 'data-code-cell="' + cell + '"';
+          let lineAttr = 'data-code-annotation="' +  annotation + '"';
+          const selector = 'span[' + cellAttr + '][' + lineAttr + ']';
+          return selector;
+        }
+        const selectCodeLines = (annoteEl) => {
+          const doc = window.document;
+          const targetCell = annoteEl.getAttribute("data-target-cell");
+          const targetAnnotation = annoteEl.getAttribute("data-target-annotation");
+          const annoteSpan = window.document.querySelector(selectorForAnnotation(targetCell, targetAnnotation));
+          const lines = annoteSpan.getAttribute("data-code-lines").split(",");
+          const lineIds = lines.map((line) => {
+            return targetCell + "-" + line;
+          })
+          // Each band is positioned against its own containing block, which is
+          // not the offsetParent of the lines, so place it from client rects.
+          const placeBand = (band, firstEl, lastEl, codeBlock) => {
+            const container = band.offsetParent;
+            if (container === null) {
+              return;
+            }
+            const containerRect = container.getBoundingClientRect();
+            // Reveal.js scales slides with a transform, so convert client
+            // pixels back to the CSS pixels of the container.
+            const scale = containerRect.height / container.offsetHeight || 1;
+            const firstRect = firstEl.getBoundingClientRect();
+            const lastRect = lastEl.getBoundingClientRect();
+            const top = (firstRect.top - containerRect.top) / scale - container.clientTop + container.scrollTop;
+            const height = (lastRect.bottom - firstRect.top) / scale;
+            band.style.top = top - 2 + "px";
+            band.style.height = height + 4 + "px";
+            if (codeBlock) {
+              // Without the copy button wrapper, the containing block is wider
+              // than the code block, so span the code block explicitly.
+              const blockRect = codeBlock.getBoundingClientRect();
+              band.style.left = (blockRect.left - containerRect.left) / scale - container.clientLeft + container.scrollLeft + "px";
+              band.style.width = blockRect.width / scale + "px";
+            }
+          };
+          if (lineIds.length > 0) {
+            const el = window.document.getElementById(lineIds[0]);
+            const lastEl = window.document.getElementById(lineIds[lineIds.length - 1]);
+            const parent = el.parentElement.parentElement;
+            // cook up a div (if necessary) and position it
+            let div = window.document.getElementById("code-annotation-line-highlight");
+            if (div === null) {
+              div = window.document.createElement("div");
+              div.setAttribute("id", "code-annotation-line-highlight");
+              div.style.position = 'absolute';
+              parent.appendChild(div);
+            }
+            placeBand(div, el, lastEl, parent.closest("div.sourceCode") || parent);
+            let gutterDiv = window.document.getElementById("code-annotation-line-highlight-gutter");
+            if (gutterDiv === null) {
+              gutterDiv = window.document.createElement("div");
+              gutterDiv.setAttribute("id", "code-annotation-line-highlight-gutter");
+              gutterDiv.style.position = 'absolute';
+              const codeCell = window.document.getElementById(targetCell);
+              const gutter = codeCell.querySelector('.code-annotation-gutter');
+              gutter.appendChild(gutterDiv);
+            }
+            placeBand(gutterDiv, el, lastEl);
+            selectedAnnoteEl = annoteEl;
+          }
+        };
+        const unselectCodeLines = () => {
+          const elementsIds = ["code-annotation-line-highlight", "code-annotation-line-highlight-gutter"];
+          elementsIds.forEach((elId) => {
+            const div = window.document.getElementById(elId);
+            if (div) {
+              div.remove();
+            }
+          });
+          selectedAnnoteEl = undefined;
+        };
+          // Handle positioning of the toggle
+      window.addEventListener(
+        "resize",
+        throttle(() => {
+          elRect = undefined;
+          if (selectedAnnoteEl) {
+            selectCodeLines(selectedAnnoteEl);
+          }
+        }, 10)
+      );
+      function throttle(fn, ms) {
+      let throttle = false;
+      let timer;
+        return (...args) => {
+          if(!throttle) { // first call gets through
+              fn.apply(this, args);
+              throttle = true;
+          } else { // all the others get throttled
+              if(timer) clearTimeout(timer); // cancel #2
+              timer = setTimeout(() => {
+                fn.apply(this, args);
+                timer = throttle = false;
+              }, ms);
+          }
+        };
+      }
+        // Attach click handler to the DT
+        const annoteDls = window.document.querySelectorAll('dt[data-target-cell]');
+        for (const annoteDlNode of annoteDls) {
+          annoteDlNode.addEventListener('click', (event) => {
+            const clickedEl = event.target;
+            if (clickedEl !== selectedAnnoteEl) {
+              unselectCodeLines();
+              const activeEl = window.document.querySelector('dt[data-target-cell].code-annotation-active');
+              if (activeEl) {
+                activeEl.classList.remove('code-annotation-active');
+              }
+              selectCodeLines(clickedEl);
+              clickedEl.classList.add('code-annotation-active');
+            } else {
+              // Unselect the line
+              unselectCodeLines();
+              clickedEl.classList.remove('code-annotation-active');
+            }
+          });
+        }
+    const findCites = (el) => {
+      const parentEl = el.parentElement;
+      if (parentEl) {
+        const cites = parentEl.dataset.cites;
+        if (cites) {
+          return {
+            el,
+            cites: cites.split(' ')
+          };
+        } else {
+          return findCites(el.parentElement)
+        }
+      } else {
+        return undefined;
+      }
+    };
+    var bibliorefs = window.document.querySelectorAll('a[role="doc-biblioref"]');
+    for (var i=0; i<bibliorefs.length; i++) {
+      const ref = bibliorefs[i];
+      const citeInfo = findCites(ref);
+      if (citeInfo) {
+        tippyHover(citeInfo.el, function() {
+          var popup = window.document.createElement('div');
+          citeInfo.cites.forEach(function(cite) {
+            var citeDiv = window.document.createElement('div');
+            citeDiv.classList.add('hanging-indent');
+            citeDiv.classList.add('csl-entry');
+            var biblioDiv = window.document.getElementById('ref-' + cite);
+            if (biblioDiv) {
+              citeDiv.innerHTML = biblioDiv.innerHTML;
+            }
+            popup.appendChild(citeDiv);
+          });
+          return popup.innerHTML;
+        });
+      }
+    }
+  });
+  </script>
+  <script type="application/javascript">
+  window.quartoScrollableRegionsLabels = {"code":"Scrollable code","output":"Scrollable output"};
+  </script>
+</div> <!-- /content -->
+<footer class="footer">
+  <div class="nav-footer">
+    <div class="nav-footer-left">
+      &nbsp;
+    </div>   
+    <div class="nav-footer-center">
+      <ul class="footer-items list-unstyled">
+    <li class="nav-item">
+ About
+  </li>  
+    <li class="nav-item">
+ License
+  </li>  
+    <li class="nav-item">
+ Trademark
+  </li>  
+</ul>
+    </div>
+    <div class="nav-footer-right">
+      &nbsp;
+    </div>
+  </div>
+</footer>
+
+
+
+
+</body></html>
