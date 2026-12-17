@@ -29,18 +29,27 @@ gradient-boosted trees, regime-switching systems, and uncertainty
 wrappers, `peshbeen` puts the entire forecasting lifecycle behind a
 single, model-agnostic contract.
 
-Compare **ETS**, **ARIMA / Auto-ARIMA**, **LightGBM / XGBoost / CatBoost
-/ TabPFN**, **Poisson/Gamma GLMs**, **Markov-switching models (`ms_arr`,
-`ms_var`)**, **VAR**, **global panels (`panel_forecaster`,
-`ml_multi_forecaster`)**, and metric-optimized **ensembles (`pesh`)**
-without rewriting a single line of preprocessing or evaluation code.
+Use built-in classical and regime-switching models (**`naive`**,
+**`ets`**, **`arima`**, **`auto_arima`**, **`glm`**, **`var`**,
+**`ms_arr`**, **`ms_var`**), model-agnostic ML wrappers
+(**`ml_forecaster`**, **`ml_direct_forecaster`**,
+**`ml_multi_output_forecaster`**, **`panel_forecaster`**,
+**`ml_multi_forecaster`**) that accept **any scikit-learn-compatible
+regressor** — from linear models, decision trees, Random Forests, and
+gradient boosting (**LightGBM**, **XGBoost**, **CatBoost**) to **neural
+networks (`MLPRegressor`)** and **TabPFN** — and metric-optimized
+**ensembles (`pesh`)**, all without rewriting a single line of
+preprocessing or evaluation code.
 
 ## Why `peshbeen`?
 
-- **One Unified Interface Across 14 Forecasters:** `.fit(df)`,
-  `.forecast(H)`, `.predict_in_sample()`, and `.cross_validate(...)`
-  behave identically across univariate, wide multivariate, and
-  long-panel models.
+- **One Unified, Model-Agnostic Interface:** `.fit(df)`, `.forecast(H)`,
+  `.predict_in_sample()`, and `.cross_validate(...)` behave identically
+  across statistical and regime-switching models **and** any
+  scikit-learn-compatible ML, tree-based, or neural network regressor
+  via `ml_forecaster`, `ml_direct_forecaster`,
+  `ml_multi_output_forecaster`, `panel_forecaster`, and
+  `ml_multi_forecaster`.
 - **Fast Native Rust Core & Parallelism:** Native Rust acceleration
   powers **ETS**, **ARIMA / SARIMAX / Auto-ARIMA**, **MS-ARR**,
   **MS-VAR**, **rolling/expanding/panel feature transforms**, and
@@ -81,7 +90,7 @@ calibrated scenarios or conformal intervals.
 
 | Capability | `peshbeen` (v0.1.4) | `sktime` | `Nixtla` (`statsforecast` / `mlforecast`) | `skforecast` | `Darts` |
 |----|----|----|----|----|----|
-| **Unified API across stats, ML & regime models** | **Yes** (14 forecasters) | Partial (estimator adapters) | Separate libraries | ML-focused | Partial (separate wrappers) |
+| **Unified API across stats, ML & regime models** | **Yes** (stats, regime & any sklearn/GBDT/ANN model) | Partial (estimator adapters) | Separate libraries | ML-focused | Partial (separate wrappers) |
 | **Native Rust acceleration** | **Yes** (`ets`, `arima`, `auto_arima`, `ms_arr`, `ms_var`, transforms, metrics) | No (Python/Numba/Cython deps) | Numba / C++ (`statsforecast`) | No (Python/pandas/Numba) | No (PyTorch / stats backends) |
 | **Markov-switching (`MS-ARR` & `MS-VAR`)** | **Built-in** (Rust EM + Optuna) | No | No | No | No |
 | **Per-series lags & transforms in wide VAR / MS-VAR** | **Yes** (`dict` per target) | No | N/A | N/A | No |
@@ -106,11 +115,10 @@ needed.
 
 ## Quick Start: Switch Models in One Line, Quantify Uncertainty in Two
 
-Below we load the monthly airline passengers dataset
-(`load_airline_passengers`), compare **three distinct model families**
-behind the exact same `.fit(train)` / `.forecast(12)` contract, and wrap
-the best model with **Weighted Signed Conformal Prediction**
-(`score="signed"`, `weight_scheme="exp"`).
+Below we load a monthly passenger series, compare **three distinct model
+families** behind the exact same `.fit(train)` / `.forecast(12)`
+contract, and wrap the best model with **Weighted Signed Conformal
+Prediction** (`score="signed"`, `weight_scheme="exp"`).
 
 ``` python
 import pandas as pd
