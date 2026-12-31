@@ -28,7 +28,7 @@ Use built-in classical and regime-switching models (**`naive`**, **`ets`**, **`a
 
 `peshbeen` is designed for real-world forecasting workflows where you need to compare statistical, ML, and regime-switching models side by side, handle structural breaks or count data, and turn forecasts into calibrated scenarios or conformal intervals.
 
-| Capability | `peshbeen` (v0.1.4) | `sktime` | `Nixtla` (`statsforecast` / `mlforecast`) | `skforecast` | `Darts` |
+| Capability | `peshbeen` | `sktime` | `Nixtla` (`statsforecast` / `mlforecast`) | `skforecast` | `Darts` |
 |--- |--- |--- |--- |--- |--- |
 | **Unified API across stats, ML &amp; regime models** | **Yes** (stats, regime &amp; any sklearn/GBDT/ANN model) | Partial (estimator adapters) | Separate libraries | ML-focused | Partial (separate wrappers) |
 | **Native Rust acceleration** | **Yes** (`ets`, `arima`, `auto_arima`, `ms_arr`, `ms_var`, transforms, metrics) | No (Python/Numba/Cython deps) | Numba / C\+\+ (`statsforecast`) | No (Python/pandas/Numba) | No (PyTorch / stats backends) |
@@ -189,7 +189,7 @@ plt.show()
 - **[5. Feature Engineering &amp; Transforms](https://mustafaslanCoto.github.io/peshbeen/guide/feature_engineering.html)** — Causal rolling/expanding windows, Box-Cox bias adjustment, Fourier terms, and encoders.
 - **[6. Probabilistic &amp; Conformal Forecasting](https://mustafaslanCoto.github.io/peshbeen/guide/probabilistic_forecasting.html)** — Scenarios (`empirical`, `kde`, `mvn`, `copula`, `student_t`), Split/Signed CP, Nex-CP, and online ACI.
 - **[7. Tuning &amp; Feature Selection](https://mustafaslanCoto.github.io/peshbeen/guide/tuning_feature_selection.html)** — `optuna_tune`, `optuna_tune_multi`, `optuna_feature_selection` (Pareto &amp; Shadow), `optuna_feature_selection_multi`, and metrics.
-- **[API Reference](https://mustafaslanCoto.github.io/peshbeen/api/api.html)** — Complete parameter signatures and docstrings for v0.1.4.
+- **[API Reference](https://mustafaslanCoto.github.io/peshbeen/api/api.html)** — Complete parameter signatures and docstrings.
 
 ## Acknowledgements
 
