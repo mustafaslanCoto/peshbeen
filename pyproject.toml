@@ -76,7 +76,7 @@ css = "styles.css"
 math = "dollars"
 toc = true
 toc-depth = 4
-exclude = ["modules/**", "images/temp/**"]
+exclude = ["modules/**"]
 nav-links = [
     { text = "Home", href = "index.html" },
     { text = "User Guide", href = "user_guide.html" },
