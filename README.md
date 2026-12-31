@@ -29,17 +29,27 @@ gradient-boosted trees, regime-switching systems, and uncertainty
 wrappers, `peshbeen` puts the entire forecasting lifecycle behind a
 single, model-agnostic contract.
 
-Use built-in classical and regime-switching models (**`naive`**,
-**`ets`**, **`arima`**, **`auto_arima`**, **`glm`**, **`var`**,
-**`ms_arr`**, **`ms_var`**), model-agnostic ML wrappers
-(**`ml_forecaster`**, **`ml_direct_forecaster`**,
-**`ml_multi_output_forecaster`**, **`panel_forecaster`**,
-**`ml_multi_forecaster`**) that accept **any scikit-learn-compatible
-regressor** — from linear models, decision trees, Random Forests, and
-gradient boosting (**LightGBM**, **XGBoost**, **CatBoost**) to **neural
-networks (`MLPRegressor`)** and **TabPFN** — and metric-optimized
-**ensembles (`pesh`)**, all without rewriting a single line of
-preprocessing or evaluation code.
+Use built-in classical and regime-switching models
+(**[`naive`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/naive.html#naive)**,
+**[`ets`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ets.html#ets)**,
+**[`arima`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/arima.html#arima)**,
+**`auto_arima`**,
+**[`glm`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/glm.html#glm)**,
+**[`var`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/var.html#var)**,
+**[`ms_arr`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_arr.html#ms_arr)**,
+**[`ms_var`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_var.html#ms_var)**),
+model-agnostic ML wrappers
+(**[`ml_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ml_forecast.html#ml_forecaster)**,
+**[`ml_direct_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/direct_ml.html#ml_direct_forecaster)**,
+**[`ml_multi_output_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/multi_output.html#ml_multi_output_forecaster)**,
+**[`panel_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/panel_forecast.html#panel_forecaster)**,
+**[`ml_multi_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ml_multi_forecast.html#ml_multi_forecaster)**)
+that accept **any scikit-learn-compatible regressor** — from linear
+models, decision trees, Random Forests, and gradient boosting
+(**LightGBM**, **XGBoost**, **CatBoost**) to **neural networks
+(`MLPRegressor`)** and **TabPFN** — and metric-optimized **ensembles
+([`pesh`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/herne_pesh.html#pesh))**,
+all without rewriting a single line of preprocessing or evaluation code.
 
 ## Why `peshbeen`?
 
@@ -47,28 +57,33 @@ preprocessing or evaluation code.
   `.predict_in_sample()`, and `.cross_validate(...)` behave identically
   across statistical and regime-switching models **and** any
   scikit-learn-compatible ML, tree-based, or neural network regressor
-  via `ml_forecaster`, `ml_direct_forecaster`,
-  `ml_multi_output_forecaster`, `panel_forecaster`, and
-  `ml_multi_forecaster`.
+  via
+  [`ml_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ml_forecast.html#ml_forecaster),
+  [`ml_direct_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/direct_ml.html#ml_direct_forecaster),
+  [`ml_multi_output_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/multi_output.html#ml_multi_output_forecaster),
+  [`panel_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/panel_forecast.html#panel_forecaster),
+  and
+  [`ml_multi_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ml_multi_forecast.html#ml_multi_forecaster).
 - **Fast Native Rust Core & Parallelism:** Native Rust acceleration
   powers **ETS**, **ARIMA / SARIMAX / Auto-ARIMA**, **MS-ARR**,
   **MS-VAR**, **rolling/expanding/panel feature transforms**, and
   **evaluation metrics** — delivering millisecond fits and multi-core
   cross-validation (`n_jobs=-1`).
-- **Multi-Series & Global Panel Forecasting (`panel_forecaster`,
-  `ml_multi_forecaster`):** Forecast many series at once with a single
-  pooled global model or cross-series lag interdependencies, accelerated
-  by Rust panel feature builders.
-- **First-Class Markov-Switching Models (`ms_arr`, `ms_var`):**
-  Log-space Forward–Backward (Baum–Welch) EM with L2 ridge
-  regularization, fold-safe feature standardization (`standardize=True`
-  with unpenalized intercept), per-series lag dictionaries, and native
-  Optuna tuning/selection.
-- **Exact Reversible Preprocessing Pipeline:** Box-Cox variance
-  stabilization (with optional bias adjustment),
-  global/polynomial/piecewise-linear (`change_points`) or local ETS
-  detrending, differencing, and causal lag transforms apply identically
-  across every model family.
+- **Multi-Series & Global Panel Forecasting
+  ([`panel_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/panel_forecast.html#panel_forecaster),
+  [`ml_multi_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ml_multi_forecast.html#ml_multi_forecaster)):**
+  Forecast many series at once with a pooled global model or
+  cross-series lag dependencies, powered by fast Rust-accelerated data
+  preparation under the hood.
+- **First-Class Markov-Switching Models
+  ([`ms_arr`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_arr.html#ms_arr),
+  [`ms_var`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_var.html#ms_var)):**
+  Log-space Forward–Backward (Baum–Welch) EM estimation with L2 ridge
+  regularization, flexible per-series lag structures, and
+  regime-weighted multi-step forecasting.
+- **Exact Reversible Preprocessing Pipeline:** Box-Cox stabilization,
+  linear/piecewise (`change_points`) or ETS detrending, differencing,
+  and causal lag transforms work identically across every model family.
 - **Full Uncertainty Stack — Scenarios & Modern Conformal Suite:**
   Generate Monte Carlo trajectories (`empirical`, `kde`,
   `gaussian`/`mvn`, `copula`, multivariate `student_t`) **or**
@@ -76,10 +91,15 @@ preprocessing or evaluation code.
   **Weighted Nex-CP** (Barber et al., 2023), and **Online Adaptive
   Conformal Inference (ACI)** (Gibbs & Candès, 2021).
 - **Joint Optuna Tuning & Consensus/Shadow Feature Selection:**
-  `optuna_tune`, `optuna_tune_multi`, `optuna_feature_selection`
-  (including `ms_arr`), and `optuna_feature_selection_multi` combine TPE
-  search, fold-matrix caching, Pareto & Boruta-style shadow pruning, and
-  CV-gated rollback.
+  [`optuna_tune`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_tune),
+  [`optuna_tune_multi`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_tune_multi),
+  [`optuna_feature_selection`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_feature_selection)
+  (including
+  [`ms_arr`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_arr.html#ms_arr)),
+  and
+  [`optuna_feature_selection_multi`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_feature_selection_multi)
+  combine TPE search, fold-matrix caching, Pareto & Boruta-style shadow
+  pruning, and CV-gated rollback.
 
 ## How `peshbeen` Compares
 
@@ -91,13 +111,13 @@ calibrated scenarios or conformal intervals.
 | Capability | `peshbeen` (v0.1.4) | `sktime` | `Nixtla` (`statsforecast` / `mlforecast`) | `skforecast` | `Darts` |
 |----|----|----|----|----|----|
 | **Unified API across stats, ML & regime models** | **Yes** (stats, regime & any sklearn/GBDT/ANN model) | Partial (estimator adapters) | Separate libraries | ML-focused | Partial (separate wrappers) |
-| **Native Rust acceleration** | **Yes** (`ets`, `arima`, `auto_arima`, `ms_arr`, `ms_var`, transforms, metrics) | No (Python/Numba/Cython deps) | Numba / C++ (`statsforecast`) | No (Python/pandas/Numba) | No (PyTorch / stats backends) |
+| **Native Rust acceleration** | **Yes** ([`ets`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ets.html#ets), [`arima`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/arima.html#arima), `auto_arima`, [`ms_arr`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_arr.html#ms_arr), [`ms_var`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_var.html#ms_var), transforms, metrics) | No (Python/Numba/Cython deps) | Numba / C++ (`statsforecast`) | No (Python/pandas/Numba) | No (PyTorch / stats backends) |
 | **Markov-switching (`MS-ARR` & `MS-VAR`)** | **Built-in** (Rust EM + Optuna) | No | No | No | No |
 | **Per-series lags & transforms in wide VAR / MS-VAR** | **Yes** (`dict` per target) | No | N/A | N/A | No |
-| **Multi-series & global panel forecasting** | **Built-in** (`panel_forecaster`, `ml_multi_forecaster`, Rust-accelerated) | Partial | `mlforecast` | `ForecasterRecursiveMultiSeries` | Global models |
+| **Multi-series & global panel forecasting** | **Built-in** ([`panel_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/panel_forecast.html#panel_forecaster), [`ml_multi_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ml_multi_forecast.html#ml_multi_forecaster), Rust-accelerated) | Partial | `mlforecast` | `ForecasterRecursiveMultiSeries` | Global models |
 | **Piecewise-linear & ETS detrending across all models** | **Built-in** | Manual pipelines | Manual | Manual / exogenous | Manual |
 | **Joint scenarios (`copula`, `mvn`, `student_t`) + Nex-CP & ACI conformal** | **Built-in** | Partial | Conformal in `mlforecast` (no Nex-CP/ACI) | Bootstrapped intervals | Quantile / Monte Carlo |
-| **Joint Optuna + Pareto/Shadow feature selection** | **Built-in** (incl. `ms_arr` & multi) | Grid/Random search | External | Grid/Bayes + RFECV | External |
+| **Joint Optuna + Pareto/Shadow feature selection** | **Built-in** (incl. [`ms_arr`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_arr.html#ms_arr) & multi) | Grid/Random search | External | Grid/Bayes + RFECV | External |
 | **Deep learning (LSTM, N-BEATS, Transformers)** | Under consideration for future releases | Partial | `neuralforecast` | No | **Yes** |
 
 ## Installation
@@ -222,15 +242,29 @@ width="1085" height="489" />
 - **[User Guide Overview](user_guide.ipynb)** — Architecture, data
   layouts, preprocessing order, and Rust parallelism.
 - **[1. Univariate Models & Ensembling](guide/01_model_zoo.ipynb)** —
-  `naive`, `ets`, `arima`, `auto_arima`, `ml_forecaster`,
-  `ml_direct_forecaster`, `glm`, `TabPFN`, and `pesh`.
+  [`naive`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/naive.html#naive),
+  [`ets`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ets.html#ets),
+  [`arima`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/arima.html#arima),
+  `auto_arima`,
+  [`ml_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ml_forecast.html#ml_forecaster),
+  [`ml_direct_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/direct_ml.html#ml_direct_forecaster),
+  [`glm`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/glm.html#glm),
+  `TabPFN`, and
+  [`pesh`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/herne_pesh.html#pesh).
 - **[2. Markov-Switching Models](guide/02_regime_switching.ipynb)** —
-  Deep dive into `ms_arr` & `ms_var` with log-space Forward–Backward
-  (Baum–Welch) EM, `standardize`, and `ridge`.
+  Deep dive into
+  [`ms_arr`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_arr.html#ms_arr)
+  &
+  [`ms_var`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ms_var.html#ms_var)
+  with log-space Forward–Backward (Baum–Welch) EM, `standardize`, and
+  `ridge`.
 - **[3. Multivariate & Panel
-  Forecasting](guide/03_multivariate_panel.ipynb)** — `var`,
-  `ml_multi_output_forecaster`, `panel_forecaster`, and
-  `ml_multi_forecaster`.
+  Forecasting](guide/03_multivariate_panel.ipynb)** —
+  [`var`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/var.html#var),
+  [`ml_multi_output_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/multi_output.html#ml_multi_output_forecaster),
+  [`panel_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/panel_forecast.html#panel_forecaster),
+  and
+  [`ml_multi_forecaster`](https://mustafaslanCoto.github.io/peshbeen/modules/02_models/ml_multi_forecast.html#ml_multi_forecaster).
 - **[4. Stationarity, Diagnostics &
   Detrending](guide/04_stationarity_detrending.ipynb)** — Unit-root
   tests, CCF/ACF/PACF, differencing, ETS & piecewise-linear breakpoints.
@@ -243,9 +277,13 @@ width="1085" height="489" />
   (`empirical`, `kde`, `mvn`, `copula`, `student_t`), Split/Signed CP,
   Nex-CP, and online ACI.
 - **[7. Tuning & Feature
-  Selection](guide/07_tuning_feature_selection.ipynb)** — `optuna_tune`,
-  `optuna_tune_multi`, `optuna_feature_selection` (Pareto & Shadow),
-  `optuna_feature_selection_multi`, and metrics.
+  Selection](guide/07_tuning_feature_selection.ipynb)** —
+  [`optuna_tune`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_tune),
+  [`optuna_tune_multi`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_tune_multi),
+  [`optuna_feature_selection`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_feature_selection)
+  (Pareto & Shadow),
+  [`optuna_feature_selection_multi`](https://mustafaslanCoto.github.io/peshbeen/modules/model_selection.html#optuna_feature_selection_multi),
+  and metrics.
 - **[API Reference](api/api.ipynb)** — Complete parameter signatures and
   docstrings for v0.1.4.
 

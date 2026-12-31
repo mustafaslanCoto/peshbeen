@@ -5,12 +5,11 @@ from __future__ import annotations
 from typing import List, Dict, Optional, Callable, Tuple, Any, Union
 import time
 import copy
-import itertools
 import warnings
 
 import numpy as np
 import pandas as pd
-from statsmodels.tsa.stattools import kpss, adfuller
+from statsmodels.tsa.stattools import adfuller
 
 from ..transformations import box_cox_transform
 from ..statstools import lr_trend_model
@@ -18,6 +17,42 @@ from ..model_selection import SplitTimeSeries
 from ..helpers import _run_parallel, _prefer_threads_for_model, _resolve_n_jobs
 from .arima import arima
 import peshbeen._core as _core
+
+
+_KPSS_CRIT = np.array([0.347, 0.463, 0.574, 0.739], dtype=np.float64)
+_KPSS_PVAL = np.array([0.10, 0.05, 0.025, 0.01], dtype=np.float64)
+
+
+def _kpss_level(y: np.ndarray, nlags: int) -> Tuple[float, float]:
+    """Compute level-stationarity KPSS statistic and Table-1 interpolated p-value."""
+    n = len(y)
+    if n < 4:
+        return 0.0, 0.10
+    resid = y - y.mean()
+    s2 = float(np.dot(resid, resid)) / n
+    if s2 <= 1e-15:
+        return 0.0, 0.10
+    max_lag = min(max(int(nlags), 0), n - 1)
+    if max_lag > 0:
+        # Bartlett-weighted Newey-West long-run variance
+        denom = float(max_lag + 1)
+        cov_sum = 0.0
+        for lag in range(1, max_lag + 1):
+            w_l = 1.0 - lag / denom
+            cov_sum += w_l * (float(np.dot(resid[lag:], resid[:-lag])) / n)
+        s2 += 2.0 * cov_sum
+    if s2 <= 1e-15:
+        return 0.0, 0.10
+    eta = float(np.sum(np.cumsum(resid) ** 2)) / (float(n) * float(n))
+    stat = eta / s2
+    if not np.isfinite(stat):
+        return 0.0, 0.10
+    if stat <= _KPSS_CRIT[0]:
+        return stat, 0.10
+    if stat >= _KPSS_CRIT[-1]:
+        return stat, 0.01
+    pval = float(np.interp(stat, _KPSS_CRIT, _KPSS_PVAL))
+    return stat, pval
 
 
 #| export
@@ -65,8 +100,10 @@ def check_stationarity_d(
 
             if test == "kpss":
                 # Null hypothesis H0: Series is level stationary
+                # Short-lag rule matching R forecast::ndiffs / statsforecast: floor(3 * sqrt(n) / 13)
                 try:
-                    stat, pval, _, _ = kpss(y_curr, regression="c", nlags="auto")
+                    nlags = max(0, int(np.floor(3.0 * np.sqrt(len(y_curr)) / 13.0)))
+                    stat, pval = _kpss_level(y_curr, nlags=nlags)
                     is_stationary = (pval >= alpha)
                 except Exception as ex:
                     logs.append({"d": d, "stat": np.nan, "pval": np.nan, "action": f"kpss_error_{ex}"})
@@ -105,7 +142,8 @@ def check_stationarity_d(
             # Max d reached
             try:
                 if test == "kpss":
-                    stat, pval, _, _ = kpss(y_curr, regression="c", nlags="auto")
+                    nlags = max(0, int(np.floor(3.0 * np.sqrt(len(y_curr)) / 13.0)))
+                    stat, pval = _kpss_level(y_curr, nlags=nlags)
                 else:
                     res = adfuller(y_curr)
                     stat, pval = res[0], res[1]
@@ -276,7 +314,8 @@ class auto_arima:
         box_cox_biasadj: bool = False,
         cat_variables: Optional[List[str]] = None,
         categorical_encoder: Optional[Any] = None,
-        target_encode: bool = False,
+        method: str = "css-ml",
+        approximation: bool = False,
         maxiter: int = 200,
         tol: float = 1e-7,
         trace: bool = False,
@@ -354,16 +393,32 @@ class auto_arima:
             List of categorical covariate column names.
         categorical_encoder : object, optional
             Categorical encoder instance (e.g. OneHotEncoder).
-        target_encode : bool, default False
-            Whether target encoding is applied.
+        method : str, default 'css-ml'
+            Estimation method passed to candidate and final ``arima`` fits:
+            - ``'css-ml'`` (default): Two-stage PACF-constrained CSS warm start followed by exact
+              steady-state Kalman Gaussian maximum likelihood estimation (falls back to PACF-CSS
+              automatically when ``r = max(p*, q* + 1) > 64``).
+            - ``'css'``: Fast PACF-constrained Conditional Sum of Squares estimation.
+        approximation : bool, default False
+            If ``True`` and ``method='css-ml'``, candidate models during the search are scored
+            using fast PACF-constrained CSS on a common conditioning window, and the selected
+            best model is refitted with exact Kalman ``'css-ml'``.
         maxiter : int, default 200
-            Maximum L-BFGS-B iterations per candidate ARIMA model.
+            Maximum L-BFGS iterations per candidate ARIMA model.
         tol : float, default 1e-7
             Convergence tolerance for optimizer.
         trace : bool, default False
             Whether to print candidate models and their criterion scores during search.
         **kwargs :
             Additional parameter aliases (e.g. maxp, maxq, maxP, maxQ, s, include_constant).
+
+        Raises
+        ------
+        ValueError
+            If ``criterion`` is not ``'aicc'``, ``'aic'``, or ``'bic'``, or ``method`` is not
+            ``'css-ml'`` or ``'css'``.
+        TypeError
+            If unexpected keyword arguments are supplied.
         """
         # Handle aliases
         if "maxp" in kwargs:
@@ -382,6 +437,9 @@ class auto_arima:
             seasonal_length = kwargs.pop("s")
         if "include_constant" in kwargs:
             with_intercept = kwargs.pop("include_constant")
+        if kwargs:
+            unexpected = ", ".join(sorted(kwargs.keys()))
+            raise TypeError(f"auto_arima() got unexpected keyword argument(s): {unexpected}")
 
         self.target_col = target_col
         self.seasonal_length = seasonal_length
@@ -420,11 +478,14 @@ class auto_arima:
         self.box_cox_biasadj = box_cox_biasadj
         self.cat_variables = cat_variables
         self.categorical_encoder = categorical_encoder
-        self.target_encode = target_encode
+        method_norm = str(method).lower()
+        if method_norm not in ("css-ml", "css"):
+            raise ValueError(f"method must be 'css-ml' or 'css', got '{method}'.")
+        self.method = method_norm
+        self.approximation = bool(approximation)
         self.maxiter = maxiter
         self.tol = tol
         self.trace = trace
-        self.extra_kwargs = kwargs
 
         # Fit placeholders
         self.best_model_: Optional[arima] = None
@@ -455,113 +516,6 @@ class auto_arima:
         self.intercept_: float = 0.0
         self.beta_: Optional[np.ndarray] = None
         self.cv_summary: Optional[pd.DataFrame] = None
-
-    def _eval_model(
-        self,
-        df: pd.DataFrame,
-        p: int,
-        d: int,
-        q: int,
-        P: int,
-        D: int,
-        Q: int,
-        inc_c: bool,
-        evaluated: Dict[Tuple[int, int, int, int, int, int, bool], Tuple[float, Optional[arima]]],
-        records: List[Dict[str, Any]],
-    ) -> Tuple[float, Optional[arima]]:
-        """Fit a single ARIMA candidate, record performance, and update model cache."""
-        key = (p, d, q, P, D, Q, inc_c)
-        if key in evaluated:
-            return evaluated[key]
-
-        # Enforce bounds
-        if not (0 <= p <= self.max_p and 0 <= q <= self.max_q):
-            evaluated[key] = (np.inf, None)
-            return np.inf, None
-        if self.s > 1:
-            if not (0 <= P <= self.max_P and 0 <= Q <= self.max_Q and 0 <= D <= self.max_D):
-                evaluated[key] = (np.inf, None)
-                return np.inf, None
-        else:
-            if P != 0 or Q != 0 or D != 0:
-                evaluated[key] = (np.inf, None)
-                return np.inf, None
-
-        # Cumulative max order constraint
-        if self.max_order is not None and (p + q + P + Q > self.max_order):
-            evaluated[key] = (np.inf, None)
-            return np.inf, None
-
-        score = np.inf
-        fitted_mod = None
-        fit_time = 0.0
-
-        try:
-            cand = arima(
-                target_col=self.target_col,
-                order=(p, d, q),
-                seasonal_order=(P, D, Q) if self.s > 1 else (0, 0, 0),
-                seasonal_length=self.s if self.s > 1 else None,
-                lag_transform=self.lag_transform,
-                trend=self.trend,
-                pol_degree=self.pol_degree,
-                ets_params=self.ets_params,
-                change_points=self.change_points,
-                box_cox=self.box_cox,
-                box_cox_biasadj=self.box_cox_biasadj,
-                cat_variables=self.cat_variables,
-                categorical_encoder=self.categorical_encoder,
-                target_encode=self.target_encode,
-                include_constant=inc_c,
-                maxiter=self.maxiter,
-                tol=self.tol
-            )
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                cand.fit(df)
-
-            fit_time = cand.fit_time_
-            if self.criterion == "aicc":
-                val = cand.aicc
-            elif self.criterion == "aic":
-                val = cand.aic
-            elif self.criterion == "bic":
-                val = cand.bic
-            else:
-                val = cand.aicc
-
-            if val is not None and not np.isnan(val) and not np.isinf(val) and val > -1e15:
-                score = float(val)
-                fitted_mod = cand
-        except Exception:
-            score = np.inf
-            fitted_mod = None
-
-        evaluated[key] = (score, fitted_mod)
-        records.append({
-            "p": p,
-            "d": d,
-            "q": q,
-            "P": P,
-            "D": D,
-            "Q": Q,
-            "s": self.s,
-            "constant": inc_c,
-            "criterion": self.criterion,
-            "score": score,
-            "aic": getattr(fitted_mod, "aic", np.nan) if fitted_mod else np.nan,
-            "aicc": getattr(fitted_mod, "aicc", np.nan) if fitted_mod else np.nan,
-            "bic": getattr(fitted_mod, "bic", np.nan) if fitted_mod else np.nan,
-            "fit_time": fit_time,
-        })
-
-        if self.trace:
-            seas_repr = f"({P},{D},{Q})[{self.s}]" if self.s > 1 else ""
-            c_str = f"constant={inc_c}"
-            score_str = f"{score:.3f}" if score < np.inf else "inf/failed"
-            print(f"Model ARIMA({p},{d},{q}){seas_repr} {c_str:<16} : {self.criterion.upper()} = {score_str}")
-
-        return score, fitted_mod
 
     def fit(self, df: pd.DataFrame) -> "auto_arima":
         """
@@ -664,8 +618,8 @@ class auto_arima:
             box_cox_biasadj=self.box_cox_biasadj,
             cat_variables=self.cat_variables,
             categorical_encoder=self.categorical_encoder,
-            target_encode=self.target_encode,
             include_constant=False,
+            method=self.method,
             maxiter=self.maxiter,
             tol=self.tol,
         )
@@ -677,20 +631,23 @@ class auto_arima:
         tmpl._raw_y = tmpl.y
         tmpl._raw_X = tmpl.X
         tmpl._exog_names = tmpl.feature_names_in_ if tmpl.X is not None else []
-        tmpl._last_index = df.index[-1]
-        tmpl._index_freq = getattr(df.index, "freq", None)
         tmpl._w_reg, tmpl._w_diff = tmpl._difference_array(tmpl._raw_y, is_2d=False)
         n_exog_ctx = len(tmpl._exog_names)
         if n_exog_ctx > 0 and tmpl._raw_X is not None:
-            tmpl._X_reg, tmpl._X_diff = tmpl._difference_array(tmpl._raw_X, is_2d=True)
+            _, tmpl._X_diff = tmpl._difference_array(tmpl._raw_X, is_2d=True)
         else:
-            tmpl._X_reg = None
             tmpl._X_diff = None
         w_c = np.ascontiguousarray(tmpl._w_diff, dtype=np.float64)
         x_diff_c = np.ascontiguousarray(tmpl._X_diff, dtype=np.float64) if (n_exog_ctx > 0 and tmpl._X_diff is not None) else None
         prep_elapsed = time.perf_counter() - t_prep0
         batch_ctx = (tmpl, w_c, x_diff_c, n_exog_ctx, prep_elapsed)
         cand_fit_times: Dict[Tuple[int, int, int, int, int, int, bool], float] = {}
+        search_method = "css" if (self.method == "css" or self.approximation) else "css-ml"
+        common_burn_in = (
+            min(self.max_p + (self.max_P * s if s > 1 else 0), max(len(w_c) - 2, 0))
+            if search_method == "css"
+            else None
+        )
 
         def _is_valid_cand(p: int, d_v: int, q: int, P: int, D_v: int, Q: int, inc_c: bool) -> bool:
             if not (0 <= p <= self.max_p and 0 <= q <= self.max_q):
@@ -707,7 +664,7 @@ class auto_arima:
 
         def _hydrate_arima(cand_tuple, res_dict) -> arima:
             p_v, d_v, q_v, P_v, D_v, Q_v, inc_c = cand_tuple
-            mod, _, _, n_exog_ctx, prep_t = batch_ctx
+            mod, w_arr, x_arr, n_exog_ctx, prep_t = batch_ctx
             mod.order = (p_v, d_v, q_v)
             mod.p, mod.d, mod.q = p_v, d_v, q_v
             mod.P, mod.D, mod.Q = (P_v, D_v, Q_v) if s > 1 else (0, 0, 0)
@@ -715,6 +672,7 @@ class auto_arima:
             mod.seasonal_length = s if s > 1 else None
             mod.s = s if s > 1 else 0
             mod.include_constant = inc_c
+            mod.method = self.method
             mod.param_names_ = (
                 [f"ar.L{i}" for i in range(1, mod.p + 1)]
                 + [f"ma.L{j}" for j in range(1, mod.q + 1)]
@@ -723,8 +681,27 @@ class auto_arima:
                 + (["const"] if inc_c else [])
                 + (list(mod._exog_names) if n_exog_ctx > 0 else [])
             )
-            fit_t = prep_t + cand_fit_times.get(cand_tuple, 0.0)
-            mod._apply_rust_fit_result(res_dict, n_exog_ctx, time.perf_counter() - fit_t)
+            # Refit winning order with final method and full standard errors
+            t_final0 = time.perf_counter()
+            final_res = _core.sarimax_fit(
+                w_arr,
+                x_arr,
+                int(mod.p),
+                int(mod.q),
+                int(mod.P),
+                int(mod.Q),
+                int(mod.s),
+                bool(inc_c),
+                int(self.maxiter),
+                float(self.tol),
+                method=self.method,
+                css_burn_in=None,
+                compute_se=True,
+            )
+            if not final_res.get("ok", True):
+                final_res = res_dict
+            fit_t = prep_t + cand_fit_times.get(cand_tuple, 0.0) + (time.perf_counter() - t_final0)
+            mod._apply_rust_fit_result(final_res, n_exog_ctx, time.perf_counter() - fit_t)
             return mod
 
         def _eval_batch(cands: List[Tuple[int, int, int, int, int, int, bool]]):
@@ -747,7 +724,15 @@ class auto_arima:
             specs = [(c[0], c[2], c[3], c[5], c[6]) for c in to_run]
             t_batch0 = time.perf_counter()
             res_list = _core.sarimax_batch_fit(
-                w_c, x_diff_c, specs, int(s if s > 1 else 0), int(self.maxiter), float(self.tol)
+                w_c,
+                x_diff_c,
+                specs,
+                int(s if s > 1 else 0),
+                int(self.maxiter),
+                float(self.tol),
+                method=search_method,
+                css_burn_in=common_burn_in,
+                compute_se=False,
             )
             per_cand_time = (time.perf_counter() - t_batch0) / max(len(to_run), 1)
             out = []
@@ -755,7 +740,17 @@ class auto_arima:
                 p_v, d_v, q_v, P_v, D_v, Q_v, inc_c = c
                 cand_fit_times[c] = per_cand_time
                 ok = res_d["ok"]
-                if ok:
+                min_ar_root = float(res_d.get("min_ar_root", np.inf))
+                min_ma_root = float(res_d.get("min_ma_root", np.inf))
+                is_near_unit = False
+                if (p_v > 0 or P_v > 0) and min_ar_root < 1.01:
+                    is_near_unit = True
+                if (q_v >= 2 or Q_v >= 1) and min_ma_root < 1.01:
+                    is_near_unit = True
+                elif (q_v == 1 and Q_v == 0) and min_ma_root < 1.001:
+                    is_near_unit = True
+
+                if ok and not is_near_unit:
                     crit = self.criterion.lower()
                     if crit == "aicc":
                         val = float(res_d["aicc"])
@@ -918,6 +913,15 @@ class auto_arima:
 
         if best_res_obj is not None:
             best_model = _hydrate_arima(best_cand, best_res_obj) if batch_ctx is not None else best_res_obj
+            if best_model is not None and self.approximation and self.method == "css-ml":
+                if self.criterion == "aicc":
+                    refit_score = best_model.aicc
+                elif self.criterion == "aic":
+                    refit_score = best_model.aic
+                else:
+                    refit_score = best_model.bic
+                if refit_score is not None and np.isfinite(refit_score):
+                    best_score = float(refit_score)
         else:
             best_model = None
 
@@ -1076,10 +1080,6 @@ class auto_arima:
             "bic": top_df["bic"].round(4).values,
         })
         return out_df
-
-    def top_modes(self, n: int = 5) -> pd.DataFrame:
-        """Alias for top_models(n)."""
-        return self.top_models(n=n)
 
     @property
     def best_orders(self) -> Dict[str, Any]:
@@ -1247,8 +1247,8 @@ class auto_arima:
                 box_cox_biasadj=self.box_cox_biasadj,
                 cat_variables=self.cat_variables,
                 categorical_encoder=self.categorical_encoder,
-                target_encode=self.target_encode,
                 include_constant=sel_c,
+                method=self.method,
                 maxiter=self.maxiter,
                 tol=self.tol,
             )
@@ -1400,6 +1400,13 @@ class auto_arima:
                 raise ValueError(f"Unknown parameter '{k}' for auto_arima.")
             if k == "criterion":
                 self.criterion = str(v).lower()
+            elif k == "method":
+                method_norm = str(v).lower()
+                if method_norm not in ("css-ml", "css"):
+                    raise ValueError(f"method must be 'css-ml' or 'css', got '{v}'.")
+                self.method = method_norm
+            elif k == "approximation":
+                self.approximation = bool(v)
             elif k == "seasonal_length":
                 self.seasonal_length = v
                 self.s = int(v) if (v is not None and v > 1) else 0

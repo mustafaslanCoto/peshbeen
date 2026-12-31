@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import List, Dict, Optional, Callable, Tuple, Any, Union
 import time
 import copy
-import warnings
 
 import numpy as np
 import pandas as pd
@@ -20,6 +19,15 @@ import peshbeen._core as _core
 
 
 class arima:
+    """
+    Seasonal ARIMA / SARIMAX forecasting model backed by a native Rust engine.
+
+    Supports Jones (1980) / Monahan (1984) PACF-constrained estimation using either
+    two-stage exact steady-state Kalman maximum likelihood (``method='css-ml'``) or
+    fast conditional sum of squares (``method='css'``), with full integration into
+    the ``peshbeen`` preprocessing pipeline (categorical encoding, Box-Cox transforms,
+    trend removal, and lag transforms).
+    """
 
     def __init__(
         self,
@@ -36,8 +44,8 @@ class arima:
         box_cox_biasadj: bool = False,
         cat_variables: Optional[List[str]] = None,
         categorical_encoder: Optional[Any] = None,
-        target_encode: bool = False,
         include_constant: bool = False,
+        method: str = "css-ml",
         maxiter: int = 200,
         tol: float = 1e-7,
     ) -> None:
@@ -72,18 +80,30 @@ class arima:
             List of categorical feature column names. If provided, these columns will be treated as categorical variables and encoded accordingly. Default is None (no categorical variables).
         categorical_encoder : object, optional
             Categorical encoder object (e.g. OneHotEncoder(), MeanEncoder(), TargetEncoder(), etc.) to apply to the categorical variables specified in cat_variables. The encoder should have fit() and transform() methods that can be applied to the input DataFrame. Default is None (no categorical encoding).
-        target_encode : bool, optional
-            Whether target encoding is used for categorical variables. Default is False.
         include_constant : bool, optional
             Whether to estimate an intercept/drift constant term in the ARIMA model. Default is False.
+        method : str, default 'css-ml'
+            Estimation method:
+            - ``'css-ml'`` (default): Two-stage PACF-constrained CSS warm start followed by exact
+              steady-state Kalman Gaussian maximum likelihood estimation (falls back to PACF-CSS
+              automatically when the minimal state dimension ``r = max(p*, q* + 1) > 64``).
+            - ``'css'``: Fast PACF-constrained Conditional Sum of Squares estimation.
         maxiter : int, optional
-            Maximum number of L-BFGS-B iterations during parameter estimation. Default is 200.
+            Maximum number of L-BFGS iterations during parameter estimation. Default is 200.
         tol : float, optional
-            Convergence tolerance for L-BFGS-B optimization. Default is 1e-7.
+            Convergence tolerance for L-BFGS optimization. Default is 1e-7.
 
         Returns
         -------
         None
+
+        Raises
+        ------
+        ValueError
+            If ``order`` or ``seasonal_order`` does not have length 3, or ``method`` is not
+            ``'css-ml'`` or ``'css'``.
+        TypeError
+            If ``box_cox`` is neither a bool nor numeric lambda value, or ``ets_params`` is not a dict.
         """
         self.target_col = target_col
         self.order = order or (0, 0, 0)
@@ -105,8 +125,11 @@ class arima:
         self.cps = change_points
         self.cat_variables = cat_variables
         self.cat_encoder = categorical_encoder
-        self.target_encode = target_encode
         self.include_constant = include_constant
+        method_norm = str(method).lower()
+        if method_norm not in ("css-ml", "css"):
+            raise ValueError(f"method must be 'css-ml' or 'css', got '{method}'.")
+        self.method = method_norm
         self.maxiter = maxiter
         self.tol = tol
 
@@ -159,7 +182,12 @@ class arima:
         self.beta_ = None
         self.llf_ = None
         self.aic_ = None
+        self.aicc_ = None
         self.bic_ = None
+        self._n_eff_ = 0
+        self._kalman_state_ = None
+        self.min_ar_root_ = np.inf
+        self.min_ma_root_ = np.inf
         self.se_ = None
         self.t_stats_ = None
         self.p_values_ = None
@@ -173,10 +201,7 @@ class arima:
         self._exog_names = []
         self._w_reg = None
         self._w_diff = None
-        self._X_reg = None
         self._X_diff = None
-        self._last_index = None
-        self._index_freq = None
         self.feature_names_in_ = []
         self.preprocess = None
         self.orig_target = None
@@ -345,7 +370,6 @@ class arima:
         # Drop rows with missing target/base inputs before Box-Cox and trend estimation
         dfc = dfc.dropna()
         self.orig_target = dfc[self.target_col].to_numpy(dtype=np.float64, copy=True)
-        self.has_neg = bool(np.any(self.orig_target < 0))
 
         # ── Box-Cox ───────────────────────────────────────────────────────────
         if self.box_cox:
@@ -358,16 +382,15 @@ class arima:
         # ── Trend removal ─────────────────────────────────────────────────────
         if self.trend is not None:
             self.len = len(dfc)
-            self.target_orig = dfc[self.target_col].copy()
 
             if self.trend == "linear":
                 if self.cps is not None:
-                    self.trend_vals, self.lr_model, self.X_trend = lr_trend_model(
+                    self.trend_vals, self.lr_model, _ = lr_trend_model(
                         dfc[self.target_col], degree=self.pol,
                         breakpoints=self.cps, type="piecewise"
                     )
                 else:
-                    self.trend_vals, self.lr_model, self.X_trend = lr_trend_model(
+                    self.trend_vals, self.lr_model, _ = lr_trend_model(
                         dfc[self.target_col], degree=self.pol
                     )
             elif self.trend == "ets":
@@ -454,8 +477,6 @@ class arima:
         self._raw_y = self.y
         self._raw_X = self.X
         self._exog_names = self.feature_names_in_ if self.X is not None else []
-        self._last_index = df.index[-1]
-        self._index_freq = getattr(df.index, "freq", None)
 
         n_exog = len(self._exog_names)
 
@@ -467,10 +488,9 @@ class arima:
         w = self._w_diff
 
         if n_exog > 0 and self._raw_X is not None:
-            self._X_reg, self._X_diff = self._difference_array(self._raw_X, is_2d=True)
+            _, self._X_diff = self._difference_array(self._raw_X, is_2d=True)
             X_diff = self._X_diff
         else:
-            self._X_reg = None
             self._X_diff = None
             X_diff = None
 
@@ -498,7 +518,8 @@ class arima:
         res = _core.sarimax_fit(
             w_c, x_diff_c,
             int(self.p), int(self.q), int(eff_P), int(eff_Q), int(self.s),
-            bool(self.include_constant), int(self.maxiter), float(self.tol)
+            bool(self.include_constant), int(self.maxiter), float(self.tol),
+            method=self.method, css_burn_in=None, compute_se=True,
         )
         self._apply_rust_fit_result(res, n_exog, t0)
         return self
@@ -516,7 +537,13 @@ class arima:
         self.sigma2_ = float(res["sigma2"])
         self.llf_ = float(res["llf"])
         self.aic_ = float(res["aic"])
+        self.aicc_ = float(res["aicc"])
         self.bic_ = float(res["bic"])
+        self._n_eff_ = int(res.get("n_eff", len(self.residuals_)))
+        self.min_ar_root_ = float(res.get("min_ar_root", np.inf))
+        self.min_ma_root_ = float(res.get("min_ma_root", np.inf))
+        ks = res.get("kalman_state")
+        self._kalman_state_ = np.asarray(ks, dtype=np.float64) if (ks is not None and len(ks) > 0) else None
         self.se_ = res["se"]
         self.t_stats_ = res["t_stats"]
         self.p_values_ = res["p_values"]
@@ -576,11 +603,15 @@ class arima:
     @property
     def aicc(self) -> float:
         """Corrected Akaike Information Criterion."""
+        if self.aicc_ is not None:
+            return float(self.aicc_)
         if self.aic_ is None or self.params_ is None:
             return np.nan
         k = len(self.params_) + 1
-        n = len(self._w_diff) if self._w_diff is not None else 0
-        denom = max(n - k - 1, 1)
+        n = self._n_eff_ if self._n_eff_ > 0 else (len(self._w_diff) if self._w_diff is not None else 0)
+        denom = n - k - 1
+        if denom <= 0:
+            return float(np.inf)
         return float(self.aic_ + (2.0 * k * (k + 1)) / denom)
 
     @property
@@ -594,7 +625,7 @@ class arima:
         if self.llf_ is None or self.params_ is None:
             return np.nan
         k = len(self.params_) + 1
-        n = len(self._w_diff) if self._w_diff is not None else 0
+        n = self._n_eff_ if self._n_eff_ > 0 else (len(self._w_diff) if self._w_diff is not None else 0)
         if n <= 2:
             return float(np.inf)
         return float(-2.0 * self.llf_ + 2.0 * k * np.log(np.log(n)))
@@ -667,8 +698,17 @@ class arima:
             else:
                 exog_arr = None
 
-            dist_history = list(self._w_diff - (self._X_diff @ beta if self._X_diff is not None else 0.0) - intercept)
-            eps_history = list(self.residuals_)
+            use_kalman_fc = self._kalman_state_ is not None and len(self._kalman_state_) > 0
+            if use_kalman_fc:
+                k_state = self._kalman_state_.copy()
+                r_dim = len(k_state)
+                phi_pad = np.zeros(r_dim, dtype=np.float64)
+                if p_star > 0:
+                    copy_len = min(p_star, r_dim)
+                    phi_pad[:copy_len] = ar_coeffs[:copy_len]
+            else:
+                dist_history = list(self._w_diff - (self._X_diff @ beta if self._X_diff is not None else 0.0) - intercept)
+                eps_history = list(self.residuals_)
             y_hist = getattr(self, "_y_hist", None)
             if y_hist is None:
                 y_hist = np.asarray(self.y, dtype=np.float64)
@@ -690,16 +730,24 @@ class arima:
             w_preds = np.empty(H, dtype=np.float64)
 
             for h in range(H):
-                u_hat = 0.0
-                for i in range(p_star):
-                    if (i + 1) <= len(dist_history):
-                        u_hat += ar_coeffs[i] * dist_history[-(i + 1)]
-                for j in range(q_star):
-                    if (j + 1) <= len(eps_history):
-                        u_hat += ma_coeffs[j] * eps_history[-(j + 1)]
-                pred_d = u_hat + intercept
-                dist_history.append(u_hat)
-                eps_history.append(0.0)
+                if use_kalman_fc:
+                    u_hat = float(k_state[0])
+                    next_state = phi_pad * u_hat
+                    if r_dim > 1:
+                        next_state[:-1] += k_state[1:]
+                    k_state = next_state
+                    pred_d = u_hat + intercept
+                else:
+                    u_hat = 0.0
+                    for i in range(p_star):
+                        if (i + 1) <= len(dist_history):
+                            u_hat += ar_coeffs[i] * dist_history[-(i + 1)]
+                    for j in range(q_star):
+                        if (j + 1) <= len(eps_history):
+                            u_hat += ma_coeffs[j] * eps_history[-(j + 1)]
+                    pred_d = u_hat + intercept
+                    dist_history.append(u_hat)
+                    eps_history.append(0.0)
 
                 curr_len = t_init + h
                 hist_view = y_buf[:curr_len]
@@ -762,19 +810,27 @@ class arima:
             ar_coeffs = -ar_poly[1:] if p_star > 0 else np.array([], dtype=np.float64)
             ma_coeffs = ma_poly[1:] if q_star > 0 else np.array([], dtype=np.float64)
 
-            dist_history = np.ascontiguousarray(
-                self._w_diff - (self._X_diff @ beta if self._X_diff is not None else 0.0) - intercept,
-                dtype=np.float64,
-            )
-            eps_history = np.ascontiguousarray(self.residuals_, dtype=np.float64)
-            dist_pred = _core.sarimax_forecast_disturbance(
-                dist_history,
-                eps_history,
-                np.ascontiguousarray(ar_coeffs, dtype=np.float64),
-                np.ascontiguousarray(ma_coeffs, dtype=np.float64),
-                float(intercept),
-                int(H),
-            )
+            if self._kalman_state_ is not None and len(self._kalman_state_) > 0:
+                dist_pred = _core.sarimax_forecast_kalman(
+                    np.ascontiguousarray(self._kalman_state_, dtype=np.float64),
+                    np.ascontiguousarray(ar_coeffs, dtype=np.float64),
+                    float(intercept),
+                    int(H),
+                )
+            else:
+                dist_history = np.ascontiguousarray(
+                    self._w_diff - (self._X_diff @ beta if self._X_diff is not None else 0.0) - intercept,
+                    dtype=np.float64,
+                )
+                eps_history = np.ascontiguousarray(self.residuals_, dtype=np.float64)
+                dist_pred = _core.sarimax_forecast_disturbance(
+                    dist_history,
+                    eps_history,
+                    np.ascontiguousarray(ar_coeffs, dtype=np.float64),
+                    np.ascontiguousarray(ma_coeffs, dtype=np.float64),
+                    float(intercept),
+                    int(H),
+                )
 
             # Slice only the required differencing tail of _raw_X instead of copying full training matrix
             if n_exog > 0 and beta is not None and X_future is not None:
@@ -1010,7 +1066,7 @@ class arima:
         params : dict, optional
             Dictionary of parameter updates (allowed keys: ``order``, ``seasonal_order``,
             ``seasonal_length``, ``box_cox``, ``box_cox_biasadj``, ``include_constant``,
-            ``maxiter``, ``tol``).
+            ``method``, ``maxiter``, ``tol``).
         **kwargs
             Additional parameter updates passed as keyword arguments (override ``params``
             on key collision).
@@ -1025,8 +1081,8 @@ class arima:
         TypeError
             If ``params`` is not a dictionary or ``box_cox`` has an invalid type.
         ValueError
-            If an unknown parameter name is supplied or ``order`` / ``seasonal_order``
-            does not have length 3.
+            If an unknown parameter name is supplied, ``order`` / ``seasonal_order``
+            does not have length 3, or ``method`` is not ``'css-ml'`` or ``'css'``.
         """
         updates = {}
 
@@ -1039,7 +1095,7 @@ class arima:
 
         allowed = {
             "order", "seasonal_order", "seasonal_length", "box_cox", "box_cox_biasadj",
-            "include_constant", "maxiter", "tol"
+            "include_constant", "method", "maxiter", "tol"
         }
         unknown = set(updates) - allowed
         if unknown:
@@ -1072,6 +1128,11 @@ class arima:
             elif k == "seasonal_length":
                 self.seasonal_length = v
                 self.s = v if v is not None else 0
+            elif k == "method":
+                method_norm = str(v).lower()
+                if method_norm not in ("css-ml", "css"):
+                    raise ValueError(f"method must be 'css-ml' or 'css', got '{v}'.")
+                self.method = method_norm
             else:
                 setattr(self, alias.get(k, k), v)
         return self

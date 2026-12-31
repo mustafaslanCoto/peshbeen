@@ -20,7 +20,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // SARIMAX & Auto-ARIMA
     m.add_function(wrap_pyfunction!(sarimax::sarimax_fit, m)?)?;
     m.add_function(wrap_pyfunction!(sarimax::sarimax_batch_fit, m)?)?;
-    m.add_function(wrap_pyfunction!(sarimax::sarimax_iir_filter, m)?)?;
+    m.add_function(wrap_pyfunction!(sarimax::sarimax_forecast_kalman, m)?)?;
     m.add_function(wrap_pyfunction!(sarimax::sarimax_forecast_disturbance, m)?)?;
 
     // Exponential Smoothing (ETS / Holt-Winters)
