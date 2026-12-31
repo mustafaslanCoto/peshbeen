@@ -1,0 +1,174 @@
+/* peshbeen brand theme for fastship: warm cream (#FAF8F5) + teal (#20808D) */
+
+:root {
+  color-scheme: light;
+
+  /* Core warm cream surfaces & neutral ink */
+  --color-background: #FAF8F5;
+  --color-surface: #F2EEE7;
+  --color-border: #E2DCD2;
+  --color-text: #22262A;
+  --color-muted: #5C636A;
+
+  /* Teal brand accents */
+  --color-accent: #20808D;
+  --color-on-accent: #FAF8F5;
+  --v: #20808D;
+  --v1: #20B8CD;
+  --v2: #155E68;
+  --v-1: #20808D;
+  --v-2: #B9DEE3;
+  --v-3: #E6F3F5;
+
+  /* Neutral scale tuned for warm cream */
+  --n-3: #FAF8F5;
+  --n-2: #F2EEE7;
+  --n-1: #E2DCD2;
+  --n: #9AA1A8;
+  --n1: #5C636A;
+  --n2: #22262A;
+
+  /* fastship custom properties */
+  --oct-primary: #20808D;
+  --oct-primary-hover: #20B8CD;
+  --oct-header-bg: #FAF8F5;
+  --oct-header-fg: #22262A;
+  --oct-bg: #FAF8F5;
+  --oct-bg-subtle: #F2EEE7;
+  --oct-bg-card: #F2EEE7;
+  --oct-border: #E2DCD2;
+  --oct-content-max: 54rem;
+  --oct-nav-width: 15.5rem;
+  --oct-toc-width: 14.5rem;
+  --oct-gap: 2rem;
+}
+
+/* Warm cream top bar with crisp bottom hairline and teal active/hover states */
+.site-header {
+  background: var(--oct-header-bg);
+  color: var(--oct-header-fg);
+  border-bottom: 1px solid var(--oct-border);
+}
+
+.site-header .site-logo {
+  height: 2.15rem;
+  width: auto;
+  display: block;
+}
+
+.site-header a:hover,
+.header-nav a:hover,
+.header-nav nav summary:hover,
+.site-tools a:hover {
+  color: var(--oct-primary-hover);
+  background: transparent;
+}
+
+.header-nav a[aria-current] {
+  color: var(--oct-primary);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+@media (width > 72rem) {
+  .header-nav > nav > ul > li > details > ul {
+    background: var(--oct-bg);
+    border: 1px solid var(--oct-border);
+    color: var(--color-text);
+  }
+}
+
+/* Body & prose links */
+body {
+  background: var(--oct-bg);
+  color: var(--color-text);
+}
+
+main[prose] a {
+  color: var(--oct-primary);
+}
+
+main[prose] a:hover {
+  color: var(--oct-primary-hover);
+}
+
+/* Inline code & code blocks */
+main[prose] :not(pre) > code {
+  background: #EFEAE1;
+  color: #1A5C66;
+  padding: 0.1em 0.35em;
+  border-radius: 0.25rem;
+}
+
+main[prose] pre {
+  background: #F3EFE8;
+  border: 1px solid var(--oct-border);
+  border-radius: var(--oct-radius);
+  overflow-x: auto;
+}
+
+/* Notebook cell output styling */
+.cell-output,
+main[prose] blockquote {
+  border-left: 3px solid var(--oct-primary);
+}
+
+/* Left sidebar & right TOC */
+.site-nav a:hover,
+.site-nav nav summary:hover,
+.page-side a:hover {
+  color: var(--oct-primary-hover);
+  background: var(--oct-bg-subtle);
+  border-radius: var(--oct-radius);
+}
+
+.site-nav a[aria-current],
+.page-side a[aria-current] {
+  color: var(--oct-primary);
+  font-weight: 600;
+}
+
+.site-nav a[aria-current] {
+  background: #E8F2F3;
+  border-radius: var(--oct-radius);
+}
+
+.page-side a[aria-current] {
+  border-left: 2px solid var(--oct-primary);
+  padding-left: 0.6rem;
+}
+
+/* Responsive tables and plots without horizontal page clipping */
+main[prose] table {
+  display: block;
+  overflow-x: auto;
+  max-width: 100%;
+  font-size: 0.875rem;
+}
+
+main[prose] table.dataframe {
+  margin-inline: 0;
+}
+
+main[prose] td code,
+main[prose] th code {
+  font-size: 0.82em;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+main[prose] td:first-child code {
+  white-space: nowrap;
+}
+
+main[prose] img {
+  height: auto;
+  max-width: 100%;
+}
+
+/* Footer */
+footer.site {
+  background: var(--oct-bg);
+  border-top: 1px solid var(--oct-border);
+  color: var(--color-muted);
+}

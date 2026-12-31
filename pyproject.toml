@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python=">=3.10"
 license = "Apache-2.0"
 authors = [{ name = "Mustafa Aslan", email = "mustafaslan63@gmail.com" }]
-keywords = ["nbdev"]
+keywords = ["forecasting", "time-series", "rust", "machine-learning", "fastship"]
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
@@ -35,9 +35,7 @@ dependencies = [
 dev = [
     "maturin>=1.7,<2.0",
     "pytest",
-    "nbdev<3",
-    "execnb>=0.1.7,<0.2.0",
-    "fastcore<2",
+    "fastship>=0.1.56",
     "importlib-metadata",
     "matplotlib",
     "xgboost",
@@ -51,9 +49,9 @@ dev = [
 Repository = "https://github.com/mustafaslanCoto/peshbeen"
 Documentation = "https://mustafaslanCoto.github.io/peshbeen/"
 
-[project.entry-points.nbdev]
-peshbeen = "peshbeen._modidx:d"
 
+[project.entry-points.fastship]
+peshbeen = "peshbeen._modidx:d"
 [tool.maturin]
 manifest-path = "Cargo.toml"
 python-source = "."
@@ -62,22 +60,41 @@ features = ["pyo3/extension-module"]
 include = ["peshbeen/data/*"]
 exclude = ["AGENTS.md", "lit/**"]
 
-[tool.nbdev]
-repo = "peshbeen"
-lib_name = "peshbeen"
+[tool.fastship]
+lib-path = "peshbeen"
 title = "peshbeen"
-user = "mustafaslanCoto"
+description = "Unified, Rust-accelerated time series forecasting library"
+site-url = "https://mustafaslanCoto.github.io/peshbeen"
 branch = "main"
-description = "Time series forecasting library"
-author = "Mustafa Aslan"
-author_email = "mustafaslan63@gmail.com"
-min_python = "3.10"
-doc_path = "_docs"
-nbs_path = "nbs"
-recursive = true
-tst_flags = "notest"
-doc_host = "https://mustafaslanCoto.github.io"
-doc_baseurl = "/peshbeen"
-git_url = "https://github.com/mustafaslanCoto/peshbeen"
-lib_path = "peshbeen"
-custom_sidebar = false
+output = "_docs"
+tst-flags = "notest"
+version-files = ["peshbeen/__init__.py"]
+favicon = "images/peshbeen_favicon_64.png"
+logo = "images/peshbeen_logo_transparent.svg"
+show-title = false
+css = "styles.css"
+math = "dollars"
+toc = true
+toc-depth = 4
+exclude = ["modules/**", "images/temp/**"]
+nav-links = [
+    { text = "Home", href = "index.html" },
+    { text = "User Guide", href = "user_guide.html" },
+    { text = "API Reference", href = "api/api.html" },
+]
+tools = [
+    { icon = "github", href = "https://github.com/mustafaslanCoto/peshbeen", label = "GitHub" },
+]
+sidebar-links = [
+    { text = "Home & Quick Start", href = "index.ipynb" },
+    { text = "User Guide", href = "user_guide.ipynb", children = [
+        { text = "1. Univariate Models & Ensembling", href = "guide/01_model_zoo.ipynb" },
+        { text = "2. Markov-Switching Models", href = "guide/02_regime_switching.ipynb" },
+        { text = "3. Multivariate & Panel Forecasting", href = "guide/03_multivariate_panel.ipynb" },
+        { text = "4. Stationarity, Diagnostics & Detrending", href = "guide/04_stationarity_detrending.ipynb" },
+        { text = "5. Feature Engineering & Transforms", href = "guide/05_feature_engineering.ipynb" },
+        { text = "6. Probabilistic & Conformal Forecasting", href = "guide/06_probabilistic_forecasting.ipynb" },
+        { text = "7. Tuning & Feature Selection", href = "guide/07_tuning_feature_selection.ipynb" },
+    ] },
+    { text = "API Reference", href = "api/api.ipynb" },
+]

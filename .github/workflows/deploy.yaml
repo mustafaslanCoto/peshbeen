@@ -1,32 +1,31 @@
 name: Deploy to GitHub Pages
 
 permissions:
-  contents: write
+  contents: read
   pages: write
+  id-token: write
 
 on:
   push:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    env:
-      PIP_CONSTRAINT: ${{ github.workspace }}/constraints.txt
-
+    environment:
+      name: github-pages
+      url: ${{ steps.docs.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - id: docs
+        uses: AnswerDotAI/workflows/ship-docs@master
         with:
-          python-version: "3.12"
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
-
-      - uses: answerdotai/workflows/quarto-ghp@master
+          python-version: "3.13"
+          rust: "auto"
+          strict: "true"
